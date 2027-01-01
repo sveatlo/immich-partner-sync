@@ -4,11 +4,12 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Account, Config, valid_id};
 use crate::edits::EditPlan;
-use crate::immich::{Album, Asset, AssetDetails, Cleanup, Duplicate, Immich, UploadKind};
-use crate::journal::{EditedSource, Intent, Journal, JournalError, MotionUpload, Request, State};
+use crate::immich::{Album, Asset, AssetDetails, Duplicate, Immich};
+use crate::journal::{EditedSource, Intent, Journal, JournalError};
 use crate::media::{PreparedMedia, Spool};
 
 mod live;
+mod request;
 
 const PAGE_SIZE: usize = 50;
 const MAX_SELECTION: usize = 5_000;
@@ -146,10 +147,14 @@ impl Direction<'_> {
         recoveries.sort_by_key(|item| cover.as_ref() == Some(&item.id));
         for item in recoveries {
             let mut request = active.remove(&item.id).expect("journaled recovery");
-            failed |= print_outcome(route, &item.id, self.recover(&mut request, Some(&item)))?;
+            failed |= print_outcome(
+                route,
+                &item.id,
+                self.recover_request(&mut request, Some(&item)),
+            )?;
         }
         for (id, mut request) in active {
-            failed |= print_outcome(route, &id, self.recover(&mut request, None))?;
+            failed |= print_outcome(route, &id, self.recover_request(&mut request, None))?;
         }
 
         while !fresh.is_empty() {
@@ -171,32 +176,20 @@ impl Direction<'_> {
             let item = fresh
                 .remove(cover_index.unwrap_or(0))
                 .expect("remaining selection");
-            failed |= print_outcome(route, &item.id, self.deliver(&item, None))?;
+            failed |= print_outcome(route, &item.id, self.start_request(&item))?;
             refresh_cover = cover_index.is_some();
         }
         Ok(failed)
     }
 
-    fn deliver(&self, selected: &Asset, pending: Option<&mut Request>) -> Outcome {
-        let Self {
-            api,
-            sender,
-            recipient,
-            journal,
-            ..
-        } = *self;
+    fn prepare_ordinary(
+        &self,
+        selected: &Asset,
+        album: Album,
+        source: AssetDetails,
+    ) -> Result<(Intent, PreparedMedia), DeliveryError> {
+        let Self { api, sender, .. } = *self;
         let id = &selected.id;
-        if let Some(reason) = blocked_reason(selected, sender) {
-            return Err(DeliveryError::Hold(reason));
-        }
-        let album = checked_album(api, sender)?;
-        let source = api.asset(&sender.key, id)?;
-        if &source.asset != selected {
-            return Err(DeliveryError::Hold("source changed"));
-        }
-        if source.asset.live_photo_video_id.is_some() {
-            return self.deliver_live(source, &album, pending);
-        }
         let edits = api.edits(&sender.key, id)?;
         let edited_source = match selected.is_edited {
             true => Some(EditedSource {
@@ -245,62 +238,7 @@ impl Direction<'_> {
             edited_source,
             motion: None,
         };
-        let mut new_request;
-        let request = match pending {
-            Some(request) if request.intent == intended => request,
-            Some(request) => return self.review(request, "review: delivery intent changed"),
-            None => {
-                new_request = journal.start(intended)?;
-                &mut new_request
-            }
-        };
-        let duplicate = api.check_duplicate(&recipient.key, id, &request.intent.checksum)?;
-        if matches!(duplicate, Duplicate::Trashed) {
-            if request.destination.is_none() {
-                journal.advance(request, State::Cleaned, None)?;
-            }
-            return Err(DeliveryError::Hold("recipient match is trashed"));
-        }
-        match (&duplicate, &request.destination) {
-            (Duplicate::Found(id), None) => journal.record_match(request, id, None)?,
-            (Duplicate::Found(id), Some(previous)) if id == previous => {}
-            (Duplicate::Absent, None) => {}
-            _ => return self.review(request, "review: recipient match missing or changed"),
-        }
-        if let Err(error) = recheck_source(api, sender, &request.intent) {
-            if request.destination.is_none() {
-                journal.advance(request, State::Cleaned, None)?;
-            }
-            return Err(error);
-        }
-        let (destination, new) = match duplicate {
-            Duplicate::Absent => {
-                let reserve = if selected.kind == "VIDEO" {
-                    VIDEO_RESERVE
-                } else {
-                    STILL_RESERVE
-                };
-                if let Err(error) = self.require_upload_time(reserve) {
-                    journal.advance(request, State::Cleaned, None)?;
-                    return Err(error);
-                }
-                journal.advance(request, State::Uploading, None)?;
-                let upload = api
-                    .upload(
-                        &recipient.key,
-                        &media,
-                        request.intent.capture,
-                        UploadKind::Timeline,
-                    )
-                    .map_err(|reason| format!("upload outcome unconfirmed: {reason}"))?;
-                journal.record_destination(request, upload.id.clone(), upload.duplicate)?;
-                (upload.id, !upload.duplicate)
-            }
-            Duplicate::Found(id) => (id, false),
-            Duplicate::Trashed => unreachable!("trashed matches are held before delivery"),
-        };
-        drop(media);
-        self.confirm(request, destination, new, None)
+        Ok((intended, media))
     }
 
     fn prepare_original(&self, source: &AssetDetails) -> Result<PreparedMedia, DeliveryError> {
@@ -312,164 +250,9 @@ impl Direction<'_> {
         spool.classify(source).map_err(DeliveryError::Hold)
     }
 
-    fn recover(&self, request: &mut Request, selected: Option<&Asset>) -> Outcome {
-        let Some(album) = self.present_album(&request.intent.source.id)? else {
-            return self.close_absent(request);
-        };
-        match request.state {
-            State::Pending
-                if request.destination.is_none()
-                    && request.motion_upload == MotionUpload::NotStarted =>
-            {
-                return self.review(request, "review: duplicate lookup outcome uncommitted");
-            }
-            State::Cleaning => {
-                return self.review(
-                    request,
-                    "review: uncertain cleanup and selection is present",
-                );
-            }
-            State::Review => {
-                return Err(DeliveryError::Hold(
-                    "review: earlier delivery outcome or selection is uncertain",
-                ));
-            }
-            State::Cleaned => return Err(JournalError("unexpected closed request").into()),
-            _ => {}
-        }
-        if album.updated_at != request.intent.album_updated_at {
-            return self.review(request, "review: Send album changed since delivery intent");
-        }
-        let Some(selected) = selected else {
-            return Err(DeliveryError::Hold(
-                "selection is outside the eligible view",
-            ));
-        };
-        if selected != &request.intent.source {
-            return self.review(
-                request,
-                "review: source selection changed since delivery intent",
-            );
-        }
-        if matches!(request.state, State::Uploading | State::Confirmed)
-            && selected.kind == "IMAGE"
-            && !selected.is_edited
-            && selected.live_photo_video_id.is_none()
-        {
-            let source = self.api.asset(&self.sender.key, &selected.id)?;
-            if !matches_source(&source, &request.intent) {
-                return Err(DeliveryError::Hold(
-                    "source identity, content or metadata changed",
-                ));
-            }
-            self.prepare_original(&source)?
-                .verify_frames()
-                .map_err(DeliveryError::Hold)?;
-        }
-        match request.state {
-            State::Pending => self.deliver(selected, Some(request)),
-            State::Confirmed => self.clean(request),
-            State::Uploading if request.intent.motion.is_some() => self.recover_live_still(request),
-            State::Uploading => {
-                let id = &request.intent.source.id;
-                let found =
-                    self.api
-                        .check_duplicate(&self.recipient.key, id, &request.intent.checksum)?;
-                let Duplicate::Found(destination) = found else {
-                    return self.review(request, "review: no active match for uncertain upload");
-                };
-                if request
-                    .destination
-                    .as_ref()
-                    .is_some_and(|id| id != &destination)
-                {
-                    return self.review(request, "review: uncertain upload destination changed");
-                }
-                if request.destination.is_none() {
-                    self.journal
-                        .record_destination(request, destination.clone(), false)?;
-                }
-                self.confirm(request, destination, !request.upload_duplicate, None)
-            }
-            _ => unreachable!("terminal or uncertain cleanup state handled above"),
-        }
-    }
-
     fn verify_playback(&self, id: &str) -> Result<(), DeliveryError> {
         let playback = Spool::download(self.api.playback(&self.recipient.key, id)?, "VIDEO")?;
         playback.verify_video_frames().map_err(DeliveryError::Hold)
-    }
-
-    fn confirm(
-        &self,
-        request: &mut Request,
-        destination: String,
-        new: bool,
-        motion: Option<&str>,
-    ) -> Outcome {
-        if let Some(id) = motion {
-            self.verify_live_motion(&request.intent, id)?;
-        }
-        verify_delivery(
-            self.api,
-            self.recipient,
-            &request.intent,
-            &destination,
-            new,
-            motion,
-        )?;
-        if request.intent.source.kind == "VIDEO" {
-            self.verify_playback(&destination)?;
-        }
-        self.journal
-            .advance(request, State::Confirmed, Some(destination))?;
-        let Some(_) = self.present_album(&request.intent.source.id)? else {
-            return self.close_absent(request);
-        };
-        self.clean(request)
-    }
-
-    fn clean(&self, request: &mut Request) -> Outcome {
-        if self.journal.has_recoverable_peer(&request.intent)?
-            && checked_album(self.api, self.sender)?
-                .album_thumbnail_asset_id
-                .as_ref()
-                == Some(&request.intent.source.id)
-        {
-            return Err(DeliveryError::Hold(
-                "cover deferred while a peer delivery can recover",
-            ));
-        }
-        self.journal.advance(request, State::Cleaning, None)?;
-        let validation = recheck_source(self.api, self.sender, &request.intent).and_then(|start| {
-            // A re-add during the source reads must not turn this DELETE into cleanup of a new selection.
-            recheck_album(self.api, self.sender, &start)
-        });
-        if let Err(error) = validation {
-            self.journal.advance(request, State::Confirmed, None)?;
-            return Err(error);
-        }
-        let outcome = self
-            .api
-            .remove_selection(
-                &self.sender.key,
-                &self.sender.send_album_id,
-                &request.intent.source.id,
-            )
-            .map_err(|reason| format!("cleanup outcome unconfirmed: {reason}"))?;
-        match outcome {
-            Cleanup::Removed => {
-                self.journal.advance(request, State::Cleaned, None)?;
-                Ok("delivered and cleared")
-            }
-            Cleanup::Absent => self.close_absent(request),
-            Cleanup::Denied => {
-                self.journal.advance(request, State::Confirmed, None)?;
-                Err(DeliveryError::Failed(
-                    "cleanup denied before removing membership".into(),
-                ))
-            }
-        }
     }
 
     fn present_album(&self, id: &str) -> Result<Option<Album>, DeliveryError> {
@@ -483,16 +266,6 @@ impl Direction<'_> {
             return Err(DeliveryError::Hold(UNSTABLE));
         }
         Ok(present.then_some(end))
-    }
-
-    fn close_absent(&self, request: &mut Request) -> Outcome {
-        self.journal.advance(request, State::Cleaned, None)?;
-        Ok("closed: selection absent")
-    }
-
-    fn review(&self, request: &mut Request, reason: &'static str) -> Outcome {
-        self.journal.advance(request, State::Review, None)?;
-        Err(DeliveryError::Hold(reason))
     }
 }
 
