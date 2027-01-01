@@ -1,0 +1,6 @@
+/target/
+/config.json
+/secrets/
+.env
+*.sqlite
+*.sqlite-*

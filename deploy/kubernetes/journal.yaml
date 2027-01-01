@@ -1,0 +1,42 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: immich-partner-sync-journal
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  capacity:
+    storage: 1Gi
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef:
+    name: immich-partner-sync-journal
+    namespace: immich-partner-sync
+  local:
+    path: /var/lib/immich-partner-sync
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: [node.example.invalid]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: immich-partner-sync-journal
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes:
+    - ReadWriteOnce
+  volumeMode: Filesystem
+  storageClassName: ""
+  volumeName: immich-partner-sync-journal
+  resources:
+    requests:
+      storage: 1Gi

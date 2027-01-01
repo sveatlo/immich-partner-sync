@@ -1,0 +1,83 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: immich-partner-sync
+spec:
+  schedule: "*/5 * * * *"
+  concurrencyPolicy: Forbid
+  suspend: true
+  startingDeadlineSeconds: 60
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      activeDeadlineSeconds: 240
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: immich-partner-sync
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          terminationGracePeriodSeconds: 15
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: sync
+              image: registry.example.com/immich-partner-sync:replace-before-install
+              args: ["--config", "/etc/immich-partner-sync/config.json", "--dry-run"]
+              env:
+                - name: TMPDIR
+                  value: /scratch/media
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 250m
+                  memory: 256Mi
+                  ephemeral-storage: 1536Mi
+                limits:
+                  cpu: "1"
+                  memory: 1Gi
+                  ephemeral-storage: 2Gi
+              volumeMounts:
+                - name: config
+                  mountPath: /etc/immich-partner-sync
+                  readOnly: true
+                - name: credentials
+                  mountPath: /run/secrets/immich-partner-sync
+                  readOnly: true
+                - name: journal
+                  mountPath: /var/lib/immich-partner-sync
+                - name: scratch
+                  mountPath: /scratch
+          volumes:
+            - name: config
+              configMap:
+                name: immich-partner-sync-config
+            - name: credentials
+              secret:
+                secretName: immich-partner-sync-keys
+                defaultMode: 0440
+                items:
+                  - key: a
+                    path: a
+                  - key: b
+                    path: b
+            - name: journal
+              persistentVolumeClaim:
+                claimName: immich-partner-sync-journal
+            - name: scratch
+              emptyDir:
+                sizeLimit: 1536Mi

@@ -1,0 +1,8 @@
+**
+!LICENSE
+!Cargo.lock
+!Cargo.toml
+!src/
+!src/**
+!container/
+!container/entrypoint.sh
