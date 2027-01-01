@@ -73,6 +73,7 @@ struct World {
 
 #[derive(Clone, Copy, Debug)]
 enum Mutation {
+    Cover(Option<usize>),
     EditRevision,
     TighterCrop,
     Checksum,
@@ -253,6 +254,7 @@ impl World {
             return;
         }
         match self.mutate.take().unwrap().1 {
+            Mutation::Cover(cover) => self.cover = cover,
             Mutation::EditRevision => {
                 self.edit_plan.as_mut().unwrap()[0]["id"] =
                     json!("00000000-0000-4000-8000-000000000109");
@@ -1772,6 +1774,47 @@ fn cover_and_video_await_verification() -> World {
     assert_eq!(world.uploads, [1, 1]);
     assert_eq!(world.cleanup, [0, 0]);
     world
+}
+
+#[test]
+fn cleanup_uses_final_cover_before_checking_peers() {
+    for (initial, final_cover, cleanup, selected) in [
+        (None, Some(0), [0, 0], [true, true]),
+        (Some(0), None, [1, 0], [false, true]),
+    ] {
+        let mut world = cover_and_video_await_verification();
+        world.cover = initial;
+        world.bad_capture = [false; 2];
+        world.mutate = Some((Stop::CleanupEdits, Mutation::Cover(final_cover)));
+        let output = world.run(None);
+        let run = log(&output);
+        assert!(
+            world.mutate.is_none(),
+            "{initial:?} -> {final_cover:?}: {run}"
+        );
+        assert_eq!(
+            world.cleanup, cleanup,
+            "{initial:?} -> {final_cover:?}: {run}"
+        );
+        assert_eq!(
+            world.selected, selected,
+            "{initial:?} -> {final_cover:?}: {run}"
+        );
+        assert_eq!(world.uploads, [1, 1]);
+        if final_cover == Some(0) {
+            let db = rusqlite::Connection::open(world.journal_path()).unwrap();
+            let state: String = db
+                .query_row(
+                    "SELECT state FROM request WHERE asset = ?1",
+                    [SOURCES[0]],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(state, "CONFIRMED");
+            assert!(run.contains("cover deferred while a peer delivery can recover"));
+        }
+        ok(output);
+    }
 }
 
 #[test]

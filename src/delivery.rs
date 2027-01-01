@@ -409,11 +409,12 @@ fn matches_source(current: &AssetDetails, intent: &Intent) -> bool {
         && current.location() == intent.source_location
 }
 
-fn recheck_album(api: &Immich, sender: &Account, start: &Album) -> Result<(), DeliveryError> {
-    if !same_album_revision(start, &checked_album(api, sender)?) {
+fn recheck_album(api: &Immich, sender: &Account, start: &Album) -> Result<Album, DeliveryError> {
+    let final_album = checked_album(api, sender)?;
+    if !same_album_revision(start, &final_album) {
         return Err(DeliveryError::Hold(UNSTABLE));
     }
-    Ok(())
+    Ok(final_album)
 }
 
 fn checked_album(api: &Immich, sender: &Account) -> Result<Album, String> {
