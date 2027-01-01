@@ -74,7 +74,7 @@ Use the **same journal file** for every apply run on these accounts and albums. 
 
 On Linux, install ExifTool (tested with 13.68) and FFmpeg on the executable path. In addition to the dry-run scopes, each key needs `asset.download`, `asset.edit.get`, `asset.upload`, `asset.view` and `albumAsset.delete`. Never grant `asset.delete`.
 
-`--apply` streams original bytes for unedited JPEG, PNG, MP4 and MOV files that pass media checks. If the file contains detectable location tags, only a single EXIF GPS pair that exactly matches the current Immich location is supported. A stale, incomplete or unsupported location representation (such as QuickTime GPS tags) leaves the file in Send; the job does not rewrite unedited bytes. It holds media with embedded pairing indicators, unknown containers and files it cannot inspect. HEIC is not supported. For stacks, it sends only the explicitly selected IDs, including non-primary members.
+`--apply` copies unedited JPEG, PNG, MP4 and MOV files byte-for-byte when they pass media checks. This includes all embedded location tags, even if the sender changed or removed the location in Immich. Minor ExifTool warnings alone do not block these originals. Errors, non-minor warnings, embedded pairing indicators and unknown containers still leave the item in Send. HEIC is not supported. For stacks, the job sends only the explicitly selected IDs, including non-primary members.
 
 The spool uses private directories under `$TMPDIR` (or the system temp directory). Each image file is capped at 64 MiB and each video at 512 MiB. Rendering an edited JPEG uses separate source and output files. Normal exits remove the spool; a hard kill can leave it on disk.
 
@@ -86,7 +86,7 @@ Before checking for an existing match or uploading, FFmpeg must decode one frame
 
 ### Live Photos
 
-On Immich v4.0.1, the job supports an explicitly selected, unedited JPEG or PNG with an explicit `livePhotoVideoId` pointing to an unedited, unstacked, hidden MP4 or MOV owned by the sender. Both originals must pass the same checksum and location checks as standalone media and decode locally. The job holds embedded pairing identifiers and auxiliary media because [Immich can silently relink assets](https://github.com/immich-app/immich/blob/v4.0.1/server/src/services/metadata.service.ts#L175-L204), hiding an existing video and removing it from its albums. If either component is unavailable or unsafe, the still is not sent by itself.
+On Immich v4.0.1, the job supports an explicitly selected, unedited JPEG or PNG with an explicit `livePhotoVideoId` pointing to an unedited, unstacked, hidden MP4 or MOV owned by the sender. Both originals must pass the same checksum and media checks as standalone files and decode locally. The job holds embedded pairing identifiers and auxiliary media because [Immich can silently relink assets](https://github.com/immich-app/immich/blob/v4.0.1/server/src/services/metadata.service.ts#L175-L204), hiding an existing video and removing it from its albums. If either component is unavailable or unsafe, the still is not sent by itself.
 
 Delivery requires one active recipient timeline still linked to the exact recipient-owned hidden video. The same playback check applies to that video.
 

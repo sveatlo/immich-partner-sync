@@ -492,20 +492,23 @@ impl World {
                     assert_eq!((decoded.width(), decoded.height()), (96, 112));
                     0
                 } else {
-                    self.hashes
+                    let i = self
+                        .hashes
                         .iter()
                         .position(|hash| Some(hash) == req.checksum.as_ref())
-                        .unwrap()
+                        .unwrap();
+                    assert!(
+                        req.body
+                            .windows(self.bytes[i].len())
+                            .any(|part| part == self.bytes[i]),
+                        "the original bytes must be the upload body"
+                    );
+                    i
                 };
                 if self.live {
                     assert!(self.selected[0]);
                     assert!(self.copies[i].is_none(), "repeat component upload");
                     let multipart = String::from_utf8_lossy(&req.body);
-                    assert!(
-                        req.body
-                            .windows(self.bytes[i].len())
-                            .any(|p| p == self.bytes[i])
-                    );
                     self.uploads[i] += 1;
                     if i == 1 {
                         assert!(multipart.contains("name=\"visibility\"\r\n\r\nhidden\r\n"));
@@ -1213,30 +1216,58 @@ fn edited_gps_is_omitted_unless_current_location_matches() {
 }
 
 #[test]
-fn ordinary_gps_must_match_current_location_before_original_bytes_can_leave() {
-    for (gps, expected) in [
-        (None, 0),
-        (Some((11.25, 27.5)), 0),
-        (Some((-33.125, -70.25)), 1),
-    ] {
+fn ordinary_delivery_keeps_original_gps_regardless_of_immich_location() {
+    for gps in [None, Some((11.25, 27.5)), Some((-33.125, -70.25))] {
         let mut world = World::edited();
         world.edits = false;
         world.edit_plan = None;
         world.gps = gps;
         let run = world.run(None);
-        if expected == 0 {
-            assert!(
-                log(&run).contains("pending: original location unverified"),
-                "{}",
-                log(&run)
-            );
-        }
-        assert_eq!(
-            (world.uploads[0], world.cleanup[0]),
-            (expected, expected),
-            "{}",
-            log(&run)
-        );
+        assert!(log(&run).contains("delivered and cleared"), "{}", log(&run));
+        assert_eq!((world.uploads[0], world.cleanup[0]), (1, 1));
+        ok(run);
+    }
+}
+
+#[test]
+fn ordinary_delivery_admits_minor_xmp_warning_but_holds_malformed_xmp() {
+    for (xml, expected, validation) in [
+        (
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/></x:xmpmeta>"#,
+            1,
+            "0 1 1",
+        ),
+        ("<x:xmpmeta>", 0, "0 3 2"),
+    ] {
+        let mut world = World::edited();
+        world.edits = false;
+        world.edit_plan = None;
+        let mut xmp = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
+        xmp.extend_from_slice(xml.as_bytes());
+        let mut segment = vec![0xff, 0xe1];
+        segment.extend_from_slice(&u16::try_from(xmp.len() + 2).unwrap().to_be_bytes());
+        segment.extend_from_slice(&xmp);
+        world.bytes[0].splice(2..2, segment);
+        world.hashes[0] = STANDARD.encode(Sha1::digest(&world.bytes[0]));
+        let original = world.root.path().join("metadata-fixture.jpg");
+        fs::write(&original, &world.bytes[0]).unwrap();
+        let probe = Command::new("exiftool")
+            .args(["-config", "", "-j", "-n", "-validate"])
+            .arg(original)
+            .output()
+            .unwrap();
+        assert!(probe.status.success());
+        let tags: Value = serde_json::from_slice(&probe.stdout).unwrap();
+        assert_eq!(tags[0]["Validate"], validation);
+
+        let run = world.run(None);
+        let outcome = if expected == 1 {
+            "delivered and cleared"
+        } else {
+            "pending: invalid or unverified original metadata"
+        };
+        assert!(log(&run).contains(outcome), "{}", log(&run));
+        assert_eq!((world.uploads[0], world.cleanup[0]), (expected, expected));
         ok(run);
     }
 }
