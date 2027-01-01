@@ -235,10 +235,9 @@ fn text(output: &Output) -> (&str, &str) {
 }
 
 #[test]
-fn cluster_http_requires_explicit_opt_in_and_a_service_origin() {
+fn non_loopback_http_requires_explicit_opt_in() {
     let files = Files::new();
-    let service = "http://photo-api.media.svc.cluster.local:2283";
-    let mut config = files.config(service);
+    let mut config = files.config("http://photos.example.com:2283");
     // A missing journal stops apply after config validation, before DNS or network access.
     let check = |config: &Value, expected: &str| {
         let output = files.run(config, &["--apply"]);
@@ -248,11 +247,11 @@ fn cluster_http_requires_explicit_opt_in_and_a_service_origin() {
     let rejected = "config: invalid server origin";
     let accepted = "config: --apply requires an absolute journal_path";
     check(&config, rejected);
-    config["allow_in_cluster_http"] = json!(false);
+    config["allow_http"] = json!(false);
     check(&config, rejected);
-    config["allow_in_cluster_http"] = json!("true");
+    config["allow_http"] = json!("true");
     check(&config, "config: invalid config JSON");
-    config["allow_in_cluster_http"] = json!(true);
+    config["allow_http"] = json!(true);
     check(&config, accepted);
 }
 

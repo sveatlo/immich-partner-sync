@@ -38,14 +38,14 @@ If you trust the cluster network with cleartext API keys and media, you can use 
 
 ```json
 {
-  "server_url": "http://photo-api.media.svc.cluster.local:2283",
-  "allow_in_cluster_http": true
+  "server_url": "http://photo-api.media.svc.cluster.local.:2283",
+  "allow_http": true
 }
 ```
 
-Replace `photo-api`, `media` and `2283` with the Service name, namespace and port. The flag defaults to false. It only adds HTTP support for `<service>.<namespace>.svc.cluster.local`, with an optional final dot. The client uses an absolute [DNS name](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/) to skip pod search suffixes. It ignores proxies and does not follow redirects.
+Replace `photo-api`, `media` and `2283` with the Service name, namespace and port. The final dot makes the [DNS name](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/) absolute so the pod resolver skips search suffixes. The client ignores proxies and does not follow redirects.
 
-The name check cannot verify where DNS sends the request. Confirm the Service routes only to the intended Immich pods. Replace the example HTTPS egress rule with one for those pods and their target port, keeping the namespace and pod selectors in the same peer. Keep the DNS rule. Verify your network plugin enforces the policy after Service address translation before running the job.
+`allow_http` permits HTTP for any hostname or IP address, not just Kubernetes Services. Confirm the Service routes only to the intended Immich pods. Replace the example HTTPS egress rule with one for those pods and their target port, keeping the namespace and pod selectors in the same peer. Keep the DNS rule. Verify your network plugin enforces the policy after Service address translation before running the job.
 
 Choose the origin before the first apply. The journal binds to it, so switching from HTTPS to HTTP later will fail the journal check.
 

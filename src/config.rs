@@ -12,7 +12,7 @@ use serde::Deserialize;
 struct Settings {
     server_url: String,
     #[serde(default)]
-    allow_in_cluster_http: bool,
+    allow_http: bool,
     journal_path: Option<PathBuf>,
     account_a: AccountSettings,
     account_b: AccountSettings,
@@ -44,13 +44,12 @@ impl Config {
         let bytes = read_file(path, 16 * 1024).ok_or("cannot read config file within limit")?;
         let Settings {
             server_url,
-            allow_in_cluster_http,
+            allow_http,
             journal_path,
             account_a,
             account_b,
         } = serde_json::from_slice(&bytes).map_err(|_| "invalid config JSON")?;
-        let origin =
-            server_origin(&server_url, allow_in_cluster_http).ok_or("invalid server origin")?;
+        let origin = server_origin(&server_url, allow_http).ok_or("invalid server origin")?;
         if account_a.user_id == account_b.user_id
             || account_a.send_album_id == account_b.send_album_id
             || account_a.api_key_file == account_b.api_key_file
@@ -107,51 +106,24 @@ pub fn valid_id(id: &str) -> bool {
         })
 }
 
-fn server_origin(raw: &str, allow_in_cluster_http: bool) -> Option<Url> {
-    let mut url = Url::parse(raw).ok()?;
+fn server_origin(raw: &str, allow_http: bool) -> Option<Url> {
+    let url = Url::parse(raw).ok()?;
     let host = url.host_str()?;
-    if url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port() == Some(0)
-    {
-        return None;
-    }
-    match url.scheme() {
-        "https" => Some(url),
-        "http" => {
-            if host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-            {
-                return Some(url);
-            }
-            if !allow_in_cluster_http {
-                return None;
-            }
-            let name = host.strip_suffix('.').unwrap_or(host);
-            let (service, namespace) = name.strip_suffix(".svc.cluster.local")?.split_once('.')?;
-            if !valid_dns_label(service) || !valid_dns_label(namespace) {
-                return None;
-            }
-            // An absolute name prevents the pod resolver from trying search suffixes first.
-            url.set_host(Some(&format!("{name}."))).ok()?;
-            Some(url)
-        }
-        _ => None,
-    }
-}
-
-fn valid_dns_label(label: &str) -> bool {
-    (1..=63).contains(&label.len())
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    let scheme_allowed = url.scheme() == "https"
+        || (url.scheme() == "http"
+            && (allow_http
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())));
+    (scheme_allowed
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port() != Some(0))
+    .then_some(url)
 }
 
 fn read_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
@@ -169,10 +141,16 @@ mod tests {
     use super::server_origin;
 
     #[test]
-    fn cluster_http_uses_an_absolute_dns_name_and_preserves_the_port() {
-        let expected = "http://photo-api.media.svc.cluster.local.:2283/";
-        for url in ["http://photo-api.media.svc.cluster.local:2283", expected] {
-            assert_eq!(server_origin(url, true).unwrap().as_str(), expected);
+    fn http_opt_in_preserves_the_configured_origin() {
+        for url in [
+            "http://photos.example.com/",
+            "http://immich:2283/",
+            "http://192.0.2.1:2283/",
+            "http://[2001:db8::1]:2283/",
+            "http://photo-api.media.svc.cluster.local.:2283/",
+        ] {
+            assert!(server_origin(url, false).is_none(), "{url}");
+            assert_eq!(server_origin(url, true).unwrap().as_str(), url);
         }
         for url in ["http://[::1]:2283/", "https://photos.example.com/"] {
             assert_eq!(server_origin(url, true), server_origin(url, false));
@@ -181,25 +159,14 @@ mod tests {
     }
 
     #[test]
-    fn cluster_http_rejects_non_service_hosts_and_non_origins() {
+    fn http_opt_in_still_requires_an_http_or_https_origin() {
         for url in [
-            "http://photos.example.com",
-            "http://192.0.2.1:2283",
-            "http://photo-api.media.svc:2283",
-            "http://media.svc.cluster.local",
-            "http://extra.photo-api.media.svc.cluster.local",
-            "http://photo-api.media.svc.cluster.local.example.com",
-            "http://photo-api.media.not-svc.cluster.local",
-            "http://photo-api..svc.cluster.local",
-            "http://-photo.media.svc.cluster.local",
-            "http://photo.media-.svc.cluster.local",
-            "http://photo_api.media.svc.cluster.local",
-            "http://user@photo.media.svc.cluster.local",
-            "http://photo.media.svc.cluster.local:0",
-            "http://photo.media.svc.cluster.local/api",
-            "http://photo.media.svc.cluster.local?query",
-            "http://photo.media.svc.cluster.local#fragment",
-            &format!("http://{}.media.svc.cluster.local", "a".repeat(64)),
+            "ftp://photos.example.com",
+            "http://user:pass@photos.example.com",
+            "http://photos.example.com:0",
+            "http://photos.example.com/api",
+            "http://photos.example.com?query",
+            "http://photos.example.com#fragment",
         ] {
             assert!(server_origin(url, true).is_none(), "{url}");
         }
