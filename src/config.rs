@@ -11,6 +11,8 @@ use serde::Deserialize;
 #[serde(deny_unknown_fields)]
 struct Settings {
     server_url: String,
+    #[serde(default)]
+    allow_http: bool,
     journal_path: Option<PathBuf>,
     account_a: AccountSettings,
     account_b: AccountSettings,
@@ -42,11 +44,12 @@ impl Config {
         let bytes = read_file(path, 16 * 1024).ok_or("cannot read config file within limit")?;
         let Settings {
             server_url,
+            allow_http,
             journal_path,
             account_a,
             account_b,
         } = serde_json::from_slice(&bytes).map_err(|_| "invalid config JSON")?;
-        let origin = server_origin(&server_url).ok_or("invalid server origin")?;
+        let origin = server_origin(&server_url, allow_http).ok_or("invalid server origin")?;
         if account_a.user_id == account_b.user_id
             || account_a.send_album_id == account_b.send_album_id
             || account_a.api_key_file == account_b.api_key_file
@@ -103,15 +106,16 @@ pub fn valid_id(id: &str) -> bool {
         })
 }
 
-fn server_origin(raw: &str) -> Option<Url> {
+fn server_origin(raw: &str, allow_http: bool) -> Option<Url> {
     let url = Url::parse(raw).ok()?;
     let host = url.host_str()?;
     let scheme_allowed = url.scheme() == "https"
         || (url.scheme() == "http"
-            && host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback()));
+            && (allow_http
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())));
     (scheme_allowed
         && url.path() == "/"
         && url.query().is_none()
@@ -130,4 +134,41 @@ fn read_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes).ok()?;
     (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::server_origin;
+
+    #[test]
+    fn http_opt_in_preserves_the_configured_origin() {
+        for url in [
+            "http://photos.example.com/",
+            "http://immich:2283/",
+            "http://192.0.2.1:2283/",
+            "http://[2001:db8::1]:2283/",
+            "http://photo-api.media.svc.cluster.local.:2283/",
+        ] {
+            assert!(server_origin(url, false).is_none(), "{url}");
+            assert_eq!(server_origin(url, true).unwrap().as_str(), url);
+        }
+        for url in ["http://[::1]:2283/", "https://photos.example.com/"] {
+            assert_eq!(server_origin(url, true), server_origin(url, false));
+            assert_eq!(server_origin(url, true).unwrap().as_str(), url);
+        }
+    }
+
+    #[test]
+    fn http_opt_in_still_requires_an_http_or_https_origin() {
+        for url in [
+            "ftp://photos.example.com",
+            "http://user:pass@photos.example.com",
+            "http://photos.example.com:0",
+            "http://photos.example.com/api",
+            "http://photos.example.com?query",
+            "http://photos.example.com#fragment",
+        ] {
+            assert!(server_origin(url, true).is_none(), "{url}");
+        }
+    }
 }

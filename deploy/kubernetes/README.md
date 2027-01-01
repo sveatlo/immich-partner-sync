@@ -26,11 +26,28 @@ The image uses digest-pinned Rust and Debian bases, `Cargo.lock`, signed package
 
 ## Prepare a dry-run rollout separately
 
-1. **Image and route.** Replace the placeholder image with a reviewed digest for the selected node's architecture, for example `ghcr.io/sveatlo/immich-partner-sync@sha256:<digest>`. Set `server_url` to an HTTPS origin with a trusted certificate and no `/api` suffix. Its DNS answer must be the dedicated Immich HTTPS address; replace `192.0.2.10/32` with that single destination. Do not substitute a shared ingress address that also serves unrelated applications. Keep the port at TCP 443 or update both the origin and policy to match.
+1. **Image and route.** Replace the placeholder image with a reviewed digest for the selected node's architecture, for example `ghcr.io/sveatlo/immich-partner-sync@sha256:<digest>`. For the default HTTPS route, set `server_url` to an HTTPS origin with a trusted certificate and no `/api` suffix. Its DNS answer must be the dedicated Immich HTTPS address; replace `192.0.2.10/32` with that single destination. Do not substitute a shared ingress address that also serves unrelated applications. Keep the port at TCP 443 or update both the origin and policy to match.
 2. **Policy.** The policy allows only that address and TCP/UDP 53 to pods labeled `k8s-app: kube-dns` in `kube-system`. Confirm the actual resolver, service DNAT and CNI behavior before enabling the job. A policy that cannot select the actual DNS backend or see the correct destination IP should fail closed; adapt the narrow selectors to the environment, not to an unrestricted CIDR. Other policies selecting a pod can add allowed traffic, and standard NetworkPolicy does not filter DNS queries, TLS hostnames or paths. It also has node-traffic exceptions. Do not rely on this example if the actual route or CNI cannot enforce the intended isolation.
 3. **Journal.** On the chosen node, prepare `/var/lib/immich-partner-sync` on a durable local POSIX filesystem such as ext4 or XFS. Make the dedicated directory writable by UID/GID `65532:65532` (start with mode `0700`), and replace `node.example.invalid` with that node's `kubernetes.io/hostname` label. Check both file locking and durable writes on the selected filesystem; do not use NFS. The PV and claim are explicitly bound with no default storage class. `Retain` and the Argo prune/delete settings protect against automatic removal, not node or disk loss. The job cannot fail over to another node. Keep the same volume and journal path for all apply runs.
 4. **Config and keys.** Replace the account and private Send album IDs. Create the `immich-partner-sync` namespace if it does not exist. Then provision a Secret named `immich-partner-sync-keys` in that namespace through the approved secret workflow outside this example. The key names must be `a` and `b`; the pod mounts just those two files read-only, with group read access for GID 65532. Start with `user.read`, `album.read`, and `asset.read` on both keys. No key belongs in the manifest, image, config JSON or command line.
 5. **Dry-run.** Review the rendered resources again with `suspend: true` and `--dry-run`. Only after installation is separately approved, run a single Job from the suspended CronJob template and review its status and both direction summaries. A potential candidate has not passed media checks. Confirm the dry-run did not open the journal or mutate either Send album. Leave the schedule suspended until the routing, storage, scopes and egress are checked. The emptyDir holds only temporary media, below the private `$TMPDIR`; it is discarded with the Job pod. No Immich volumes or database credentials are mounted.
+
+## Optional in-cluster HTTP
+
+If you trust the cluster network with cleartext API keys and media, you can use the Immich Service instead of the HTTPS route in step 1. Set these top-level fields in `config.json`:
+
+```json
+{
+  "server_url": "http://photo-api.media.svc.cluster.local.:2283",
+  "allow_http": true
+}
+```
+
+Replace `photo-api`, `media` and `2283` with the Service name, namespace and port. The final dot makes the [DNS name](https://kubernetes.io/docs/concepts/services-networking/dns-pod-service/) absolute so the pod resolver skips search suffixes. The client ignores proxies and does not follow redirects.
+
+`allow_http` permits HTTP for any hostname or IP address, not just Kubernetes Services. Confirm the Service routes only to the intended Immich pods. Replace the example HTTPS egress rule with one for those pods and their target port, keeping the namespace and pod selectors in the same peer. Keep the DNS rule. Verify your network plugin enforces the policy after Service address translation before running the job.
+
+Choose the origin before the first apply. The journal binds to it, so switching from HTTPS to HTTP later will fail the journal check.
 
 ## Apply opt-in and upgrades
 

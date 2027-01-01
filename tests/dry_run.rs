@@ -235,6 +235,27 @@ fn text(output: &Output) -> (&str, &str) {
 }
 
 #[test]
+fn non_loopback_http_requires_explicit_opt_in() {
+    let files = Files::new();
+    let mut config = files.config("http://photos.example.com:2283");
+    // A missing journal stops apply after config validation, before DNS or network access.
+    let check = |config: &Value, expected: &str| {
+        let output = files.run(config, &["--apply"]);
+        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(text(&output).1.trim(), expected, "{}", config["server_url"]);
+    };
+    let rejected = "config: invalid server origin";
+    let accepted = "config: --apply requires an absolute journal_path";
+    check(&config, rejected);
+    config["allow_http"] = json!(false);
+    check(&config, rejected);
+    config["allow_http"] = json!("true");
+    check(&config, "config: invalid config JSON");
+    config["allow_http"] = json!(true);
+    check(&config, accepted);
+}
+
+#[test]
 fn rejects_ambiguous_routes_and_unsafe_configuration() {
     let files = Files::new();
     let config = files.config("http://127.0.0.1:1");
