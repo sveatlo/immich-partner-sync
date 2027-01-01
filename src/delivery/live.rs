@@ -3,8 +3,9 @@ use crate::journal::{MotionSource, MotionUpload};
 use crate::media::PreparedMedia;
 
 use super::{
-    Account, Album, Asset, DeliveryError, Direction, Duplicate, Immich, Intent, Outcome, Request,
-    Spool, State, UploadKind, recheck_album, recheck_source, valid_id,
+    Account, Album, Asset, DeliveryError, Direction, Duplicate, Immich, Intent, LIVE_PAIR_RESERVE,
+    Outcome, Request, Spool, State, UploadKind, VIDEO_RESERVE, recheck_album, recheck_source,
+    valid_id,
 };
 
 const COLLISION: &str = "recipient Live Photo has a partial or changed checksum match";
@@ -80,6 +81,10 @@ impl Direction<'_> {
                     self.journal.advance(request, State::Cleaned, None)?;
                     return Err(error);
                 }
+                if let Err(error) = self.require_upload_time(LIVE_PAIR_RESERVE) {
+                    self.journal.advance(request, State::Cleaned, None)?;
+                    return Err(error);
+                }
                 self.journal.begin_motion(request)?;
                 let upload = self
                     .api
@@ -121,6 +126,7 @@ impl Direction<'_> {
         let album = recheck_source(self.api, self.sender, &request.intent)?;
         self.check_recipient_motion(&request.intent, &motion_id)?;
         recheck_album(self.api, self.sender, &album)?;
+        self.require_upload_time(VIDEO_RESERVE)?;
         self.journal.advance(request, State::Uploading, None)?;
         let upload = self
             .api

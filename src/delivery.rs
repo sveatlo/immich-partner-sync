@@ -14,7 +14,26 @@ const PAGE_SIZE: usize = 50;
 const MAX_SELECTION: usize = 5_000;
 const UNSTABLE: &str = "unstable selection";
 
-pub fn run(config: &Config, journal: Option<&Journal>) -> Result<(), ()> {
+const STILL_RESERVE: Duration = Duration::from_secs(300);
+const VIDEO_RESERVE: Duration = Duration::from_secs(450);
+const LIVE_PAIR_RESERVE: Duration = Duration::from_secs(750);
+
+struct ApplyBudget {
+    cutoff: Instant,
+}
+
+impl ApplyBudget {
+    fn allows_upload(&self, now: Instant, reserve: Duration) -> bool {
+        self.cutoff
+            .checked_duration_since(now)
+            .is_some_and(|remaining| remaining >= reserve)
+    }
+}
+
+pub fn run(config: &Config, journal: Option<&Journal>, started: Instant) -> Result<(), ()> {
+    let budget = config.apply_budget_seconds.map(|seconds| ApplyBudget {
+        cutoff: started + Duration::from_secs(seconds.get().into()),
+    });
     let mut routes = [
         ("A->B", &config.a, &config.b),
         ("B->A", &config.b, &config.a),
@@ -54,6 +73,7 @@ pub fn run(config: &Config, journal: Option<&Journal>) -> Result<(), ()> {
                         sender,
                         recipient,
                         journal,
+                        budget: budget.as_ref(),
                     };
                     failed |= direction
                         .apply(route, items, album.album_thumbnail_asset_id)
@@ -95,9 +115,20 @@ struct Direction<'a> {
     sender: &'a Account,
     recipient: &'a Account,
     journal: &'a Journal,
+    budget: Option<&'a ApplyBudget>,
 }
 
 impl Direction<'_> {
+    fn require_upload_time(&self, reserve: Duration) -> Result<(), DeliveryError> {
+        if self
+            .budget
+            .is_some_and(|budget| !budget.allows_upload(Instant::now(), reserve))
+        {
+            return Err(DeliveryError::Hold("not enough apply time to start upload"));
+        }
+        Ok(())
+    }
+
     fn apply(
         &self,
         route: &str,
@@ -152,6 +183,7 @@ impl Direction<'_> {
             sender,
             recipient,
             journal,
+            ..
         } = *self;
         let id = &selected.id;
         if let Some(reason) = blocked_reason(selected, sender) {
@@ -248,6 +280,15 @@ impl Direction<'_> {
         }
         let (destination, new) = match duplicate {
             Duplicate::Absent => {
+                let reserve = if selected.kind == "VIDEO" {
+                    VIDEO_RESERVE
+                } else {
+                    STILL_RESERVE
+                };
+                if let Err(error) = self.require_upload_time(reserve) {
+                    journal.advance(request, State::Cleaned, None)?;
+                    return Err(error);
+                }
                 journal.advance(request, State::Uploading, None)?;
                 let upload = api
                     .upload(
@@ -672,6 +713,29 @@ fn report(route: &str, sender: &Account, items: &[Asset]) {
         "{route} dry-run: {} potential candidates, {blocked} blocked",
         items.len() - blocked
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_budget_admits_exact_reserve_but_not_one_millisecond_late() {
+        let start = Instant::now();
+        let budget = ApplyBudget {
+            cutoff: start + Duration::from_secs(900),
+        };
+        for (elapsed, reserve) in [
+            (600, STILL_RESERVE),
+            (450, VIDEO_RESERVE),
+            (150, LIVE_PAIR_RESERVE),
+        ] {
+            let boundary = start + Duration::from_secs(elapsed);
+            assert!(budget.allows_upload(boundary, reserve));
+            assert!(!budget.allows_upload(boundary + Duration::from_millis(1), reserve));
+        }
+        assert!(!budget.allows_upload(start + Duration::from_secs(451), VIDEO_RESERVE));
+    }
 }
 
 fn blocked_reason(item: &Asset, sender: &Account) -> Option<&'static str> {

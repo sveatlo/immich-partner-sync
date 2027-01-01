@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::net::IpAddr;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use reqwest::Url;
@@ -14,6 +15,7 @@ struct Settings {
     #[serde(default)]
     allow_http: bool,
     journal_path: Option<PathBuf>,
+    apply_budget_seconds: Option<NonZeroU32>,
     account_a: AccountSettings,
     account_b: AccountSettings,
 }
@@ -35,6 +37,7 @@ pub struct Account {
 pub struct Config {
     pub origin: Url,
     pub journal_path: Option<PathBuf>,
+    pub apply_budget_seconds: Option<NonZeroU32>,
     pub a: Account,
     pub b: Account,
 }
@@ -46,6 +49,7 @@ impl Config {
             server_url,
             allow_http,
             journal_path,
+            apply_budget_seconds,
             account_a,
             account_b,
         } = serde_json::from_slice(&bytes).map_err(|_| "invalid config JSON")?;
@@ -59,6 +63,7 @@ impl Config {
         Ok(Self {
             origin,
             journal_path,
+            apply_budget_seconds,
             a: account_a
                 .load()
                 .map_err(|()| "invalid account A IDs or key file")?,

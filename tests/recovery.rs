@@ -717,6 +717,43 @@ fn ok(output: Output) {
 }
 
 #[test]
+fn insufficient_apply_budget_defers_fresh_upload_until_next_run() {
+    for (mut world, seconds, expected_uploads) in
+        [(World::new(), 299, [1, 0]), (World::live(), 749, [1, 1])]
+    {
+        world.configure(|config| config["apply_budget_seconds"] = json!(seconds));
+        let output = world.run(None);
+        assert!(
+            output.status.success(),
+            "budget {seconds}: {}",
+            log(&output)
+        );
+        assert!(
+            log(&output).contains(&format!(
+                "A->B {} pending: not enough apply time to start upload",
+                SOURCES[0]
+            )),
+            "{}",
+            log(&output)
+        );
+        assert_eq!(world.uploads, [0, 0]);
+        assert_eq!(world.cleanup, [0, 0]);
+        assert!(world.selected[0]);
+
+        world.configure(|config| {
+            config
+                .as_object_mut()
+                .unwrap()
+                .remove("apply_budget_seconds");
+        });
+        ok(world.run(None));
+        assert_eq!(world.uploads, expected_uploads);
+        assert_eq!(world.cleanup, [1, 0]);
+        assert!(!world.selected[0]);
+    }
+}
+
+#[test]
 fn damaged_standalone_jpeg_is_held_even_if_recipient_matches() {
     let fixture = Command::new("ffmpeg")
         .args([
