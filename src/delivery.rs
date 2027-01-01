@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Account, Config, valid_id};
 use crate::edits::EditPlan;
-use crate::immich::{Album, Asset, Cleanup, Duplicate, Immich, UploadKind};
+use crate::immich::{Album, Asset, AssetDetails, Cleanup, Duplicate, Immich, UploadKind};
 use crate::journal::{EditedSource, Intent, Journal, JournalError, MotionUpload, Request, State};
-use crate::media::Spool;
+use crate::media::{PreparedMedia, Spool};
 
 mod live;
 
@@ -214,13 +214,8 @@ impl Direction<'_> {
         if edited_source.is_some() {
             require_edit_version(api)?;
         }
-        let download = api.original(&sender.key, id)?;
-        let spool = Spool::download(download, &selected.kind)?;
-        if spool.checksum != source.checksum {
-            return Err(DeliveryError::Hold("source checksum mismatch"));
-        }
         let source_location = source.location();
-        let original = spool.classify(&source).map_err(DeliveryError::Hold)?;
+        let original = self.prepare_original(&source)?;
         let media = if let Some(edited) = &edited_source {
             let rendered = original
                 .render(
@@ -308,6 +303,15 @@ impl Direction<'_> {
         self.confirm(request, destination, new, None)
     }
 
+    fn prepare_original(&self, source: &AssetDetails) -> Result<PreparedMedia, DeliveryError> {
+        let download = self.api.original(&self.sender.key, &source.asset.id)?;
+        let spool = Spool::download(download, &source.asset.kind)?;
+        if spool.checksum != source.checksum {
+            return Err(DeliveryError::Hold("source checksum mismatch"));
+        }
+        spool.classify(source).map_err(DeliveryError::Hold)
+    }
+
     fn recover(&self, request: &mut Request, selected: Option<&Asset>) -> Outcome {
         let Some(album) = self.present_album(&request.intent.source.id)? else {
             return self.close_absent(request);
@@ -346,6 +350,21 @@ impl Direction<'_> {
                 request,
                 "review: source selection changed since delivery intent",
             );
+        }
+        if matches!(request.state, State::Uploading | State::Confirmed)
+            && selected.kind == "IMAGE"
+            && !selected.is_edited
+            && selected.live_photo_video_id.is_none()
+        {
+            let source = self.api.asset(&self.sender.key, &selected.id)?;
+            if !matches_source(&source, &request.intent) {
+                return Err(DeliveryError::Hold(
+                    "source identity, content or metadata changed",
+                ));
+            }
+            self.prepare_original(&source)?
+                .verify_frames()
+                .map_err(DeliveryError::Hold)?;
         }
         match request.state {
             State::Pending => self.deliver(selected, Some(request)),
@@ -608,7 +627,7 @@ fn recheck_source(api: &Immich, sender: &Account, intent: &Intent) -> Result<Alb
     Ok(start)
 }
 
-fn matches_source(current: &crate::immich::AssetDetails, intent: &Intent) -> bool {
+fn matches_source(current: &AssetDetails, intent: &Intent) -> bool {
     current.asset == intent.source
         && current.checksum == intent.source_checksum()
         && current.file_created_at == intent.capture
@@ -715,6 +734,22 @@ fn report(route: &str, sender: &Account, items: &[Asset]) {
     );
 }
 
+fn blocked_reason(item: &Asset, sender: &Account) -> Option<&'static str> {
+    if item.owner_id != sender.user_id {
+        Some("foreign owner")
+    } else if item.is_offline {
+        Some("unavailable source")
+    } else if item.live_photo_video_id.is_some() && (item.is_edited || item.kind != "IMAGE") {
+        Some("unsupported Live Photo still")
+    } else if item.is_edited && item.kind != "IMAGE" {
+        Some("unsupported edited asset type")
+    } else if !matches!(item.kind.as_str(), "IMAGE" | "VIDEO") {
+        Some("unsupported asset type")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,21 +770,5 @@ mod tests {
             assert!(!budget.allows_upload(boundary + Duration::from_millis(1), reserve));
         }
         assert!(!budget.allows_upload(start + Duration::from_secs(451), VIDEO_RESERVE));
-    }
-}
-
-fn blocked_reason(item: &Asset, sender: &Account) -> Option<&'static str> {
-    if item.owner_id != sender.user_id {
-        Some("foreign owner")
-    } else if item.is_offline {
-        Some("unavailable source")
-    } else if item.live_photo_video_id.is_some() && (item.is_edited || item.kind != "IMAGE") {
-        Some("unsupported Live Photo still")
-    } else if item.is_edited && item.kind != "IMAGE" {
-        Some("unsupported edited asset type")
-    } else if !matches!(item.kind.as_str(), "IMAGE" | "VIDEO") {
-        Some("unsupported asset type")
-    } else {
-        None
     }
 }

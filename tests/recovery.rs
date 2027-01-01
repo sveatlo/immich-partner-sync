@@ -754,7 +754,36 @@ fn insufficient_apply_budget_defers_fresh_upload_until_next_run() {
 }
 
 #[test]
-fn damaged_standalone_jpeg_is_held_even_if_recipient_matches() {
+fn standalone_video_defers_before_upload_with_449_seconds() {
+    let mut world = World::video();
+    world.configure(|config| config["apply_budget_seconds"] = json!(449));
+    let output = world.run(None);
+    assert!(
+        log(&output).contains(&format!(
+            "A->B {} pending: not enough apply time to start upload",
+            SOURCES[1]
+        )),
+        "{}",
+        log(&output)
+    );
+    ok(output);
+    assert_eq!(world.uploads, [0, 0]);
+    assert_eq!(world.cleanup, [0, 0]);
+    assert!(world.selected[1]);
+
+    world.configure(|config| {
+        config
+            .as_object_mut()
+            .unwrap()
+            .remove("apply_budget_seconds");
+    });
+    ok(world.run(None));
+    assert_eq!(world.uploads, [0, 1]);
+    assert_eq!(world.cleanup, [0, 1]);
+    assert!(!world.selected[1]);
+}
+
+fn damaged_jpeg() -> Vec<u8> {
     let fixture = Command::new("ffmpeg")
         .args([
             "-nostdin",
@@ -790,7 +819,12 @@ fn damaged_standalone_jpeg_is_held_even_if_recipient_matches() {
     assert_eq!(end_marker, [0xff, 0xd9]);
     jpeg.truncate(scan_cutoff);
     jpeg.extend(end_marker);
+    jpeg
+}
 
+#[test]
+fn damaged_standalone_jpeg_is_held_even_if_recipient_matches() {
+    let jpeg = damaged_jpeg();
     for copy in [None, Some("timeline")] {
         let mut world = World::new();
         world.bytes[0] = jpeg.clone();
@@ -806,6 +840,48 @@ fn damaged_standalone_jpeg_is_held_even_if_recipient_matches() {
             log(&output)
         );
     }
+}
+
+#[test]
+fn legacy_uploading_damaged_jpeg_is_held() {
+    assert_legacy_damaged_jpeg_held(Stop::AfterUpload, "UPLOADING");
+}
+
+#[test]
+fn legacy_confirmed_damaged_jpeg_is_held() {
+    assert_legacy_damaged_jpeg_held(Stop::AfterConfirm, "CONFIRMED");
+}
+
+fn assert_legacy_damaged_jpeg_held(stop: Stop, state: &str) {
+    let mut world = World::new();
+    assert!(!world.run(Some(stop)).status.success());
+    assert_eq!(world.copies[0], Some("timeline"));
+    world.bytes[0] = damaged_jpeg();
+    world.hashes[0] = STANDARD.encode(Sha1::digest(&world.bytes[0]));
+    let db = rusqlite::Connection::open(world.journal_path()).unwrap();
+    downgrade_v4(&db);
+    db.execute_batch("ALTER TABLE request DROP COLUMN motion_upload; PRAGMA user_version = 2;")
+        .unwrap();
+    let journal_state = || {
+        db.query_row("SELECT state FROM request", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(journal_state(), state);
+    db.execute(
+        "UPDATE request SET intent = json_set(intent, '$.checksum', ?1)",
+        [&world.hashes[0]],
+    )
+    .unwrap();
+
+    let output = world.run(None);
+    assert_eq!(world.uploads, [1, 0], "{}", log(&output));
+    assert_eq!(world.cleanup, [0, 0], "{}", log(&output));
+    assert!(world.selected[0]);
+    assert_eq!(journal_state(), state);
+    assert!(log(&output).contains("pending: FFmpeg"), "{}", log(&output));
+    ok(output);
 }
 
 #[test]
