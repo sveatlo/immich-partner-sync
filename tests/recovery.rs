@@ -1002,6 +1002,26 @@ fn live_photo_motion_only_restart_accepts_exact_pair_if_it_now_exists() {
 }
 
 #[test]
+fn live_photo_lost_still_response_keeps_edited_copy_in_send() {
+    let mut world = World::live();
+    assert!(!world.run(Some(Stop::BeforeVerify)).status.success());
+    assert_eq!(world.uploads, [1, 1]);
+    assert_eq!(world.copies, [Some("timeline"), Some("hidden")]);
+    assert!(world.linked);
+    world.recipient_still_edited = true;
+    let output = world.run(None);
+    assert!(log(&output).contains("pending: recipient match is not an active timeline asset"));
+    assert_eq!(world.uploads, [1, 1]);
+    assert_eq!(world.cleanup, [0, 0]);
+    assert!(world.selected[0]);
+    assert_eq!(
+        recorded_match(&world),
+        ("UPLOADING".into(), Some(COPIES[0].into()), None)
+    );
+    ok(output);
+}
+
+#[test]
 fn live_photo_recovers_exact_pair_after_losing_still_response() {
     let mut world = World::live();
     world.run(Some(Stop::BeforeVerify));
