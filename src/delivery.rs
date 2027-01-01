@@ -4,9 +4,9 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Account, Config, valid_id};
 use crate::edits::EditPlan;
-use crate::immich::{Album, Asset, Cleanup, Duplicate, Immich, UploadKind};
-use crate::journal::{EditedSource, Intent, Journal, JournalError, Request, State};
-use crate::media::Spool;
+use crate::immich::{Album, Asset, AssetDetails, Cleanup, Duplicate, Immich, UploadKind};
+use crate::journal::{EditedSource, Intent, Journal, JournalError, MotionUpload, Request, State};
+use crate::media::{PreparedMedia, Spool};
 
 mod live;
 
@@ -14,7 +14,26 @@ const PAGE_SIZE: usize = 50;
 const MAX_SELECTION: usize = 5_000;
 const UNSTABLE: &str = "unstable selection";
 
-pub fn run(config: &Config, journal: Option<&Journal>) -> Result<(), ()> {
+const STILL_RESERVE: Duration = Duration::from_secs(300);
+const VIDEO_RESERVE: Duration = Duration::from_secs(450);
+const LIVE_PAIR_RESERVE: Duration = Duration::from_secs(750);
+
+struct ApplyBudget {
+    cutoff: Instant,
+}
+
+impl ApplyBudget {
+    fn allows_upload(&self, now: Instant, reserve: Duration) -> bool {
+        self.cutoff
+            .checked_duration_since(now)
+            .is_some_and(|remaining| remaining >= reserve)
+    }
+}
+
+pub fn run(config: &Config, journal: Option<&Journal>, started: Instant) -> Result<(), ()> {
+    let budget = config.apply_budget_seconds.map(|seconds| ApplyBudget {
+        cutoff: started + Duration::from_secs(seconds.get().into()),
+    });
     let mut routes = [
         ("A->B", &config.a, &config.b),
         ("B->A", &config.b, &config.a),
@@ -54,6 +73,7 @@ pub fn run(config: &Config, journal: Option<&Journal>) -> Result<(), ()> {
                         sender,
                         recipient,
                         journal,
+                        budget: budget.as_ref(),
                     };
                     failed |= direction
                         .apply(route, items, album.album_thumbnail_asset_id)
@@ -95,9 +115,20 @@ struct Direction<'a> {
     sender: &'a Account,
     recipient: &'a Account,
     journal: &'a Journal,
+    budget: Option<&'a ApplyBudget>,
 }
 
 impl Direction<'_> {
+    fn require_upload_time(&self, reserve: Duration) -> Result<(), DeliveryError> {
+        if self
+            .budget
+            .is_some_and(|budget| !budget.allows_upload(Instant::now(), reserve))
+        {
+            return Err(DeliveryError::Hold("not enough apply time to start upload"));
+        }
+        Ok(())
+    }
+
     fn apply(
         &self,
         route: &str,
@@ -152,6 +183,7 @@ impl Direction<'_> {
             sender,
             recipient,
             journal,
+            ..
         } = *self;
         let id = &selected.id;
         if let Some(reason) = blocked_reason(selected, sender) {
@@ -182,16 +214,8 @@ impl Direction<'_> {
         if edited_source.is_some() {
             require_edit_version(api)?;
         }
-        let download = api.original(&sender.key, id)?;
-        let spool = Spool::download(download, &selected.kind)?;
-        if spool.checksum != source.checksum {
-            return Err(DeliveryError::Hold("source checksum mismatch"));
-        }
         let source_location = source.location();
-        let original = spool.classify(&source).map_err(DeliveryError::Hold)?;
-        if selected.kind == "VIDEO" {
-            original.verify_frames().map_err(DeliveryError::Hold)?;
-        }
+        let original = self.prepare_original(&source)?;
         let media = if let Some(edited) = &edited_source {
             let rendered = original
                 .render(
@@ -208,6 +232,7 @@ impl Direction<'_> {
             }
             rendered
         } else {
+            original.verify_frames().map_err(DeliveryError::Hold)?;
             original
         };
         let intended = Intent {
@@ -220,11 +245,6 @@ impl Direction<'_> {
             edited_source,
             motion: None,
         };
-        let duplicate = api.check_duplicate(&recipient.key, id, &intended.checksum)?;
-        if matches!(duplicate, Duplicate::Trashed) {
-            return Err(DeliveryError::Hold("recipient match is trashed"));
-        }
-
         let mut new_request;
         let request = match pending {
             Some(request) if request.intent == intended => request,
@@ -234,10 +254,17 @@ impl Direction<'_> {
                 &mut new_request
             }
         };
+        let duplicate = api.check_duplicate(&recipient.key, id, &request.intent.checksum)?;
+        if matches!(duplicate, Duplicate::Trashed) {
+            if request.destination.is_none() {
+                journal.advance(request, State::Cleaned, None)?;
+            }
+            return Err(DeliveryError::Hold("recipient match is trashed"));
+        }
         match (&duplicate, &request.destination) {
             (Duplicate::Found(id), None) => journal.record_match(request, id, None)?,
             (Duplicate::Found(id), Some(previous)) if id == previous => {}
-            (Duplicate::Absent, None) => journal.advance(request, State::Uploading, None)?,
+            (Duplicate::Absent, None) => {}
             _ => return self.review(request, "review: recipient match missing or changed"),
         }
         if let Err(error) = recheck_source(api, sender, &request.intent) {
@@ -248,6 +275,16 @@ impl Direction<'_> {
         }
         let (destination, new) = match duplicate {
             Duplicate::Absent => {
+                let reserve = if selected.kind == "VIDEO" {
+                    VIDEO_RESERVE
+                } else {
+                    STILL_RESERVE
+                };
+                if let Err(error) = self.require_upload_time(reserve) {
+                    journal.advance(request, State::Cleaned, None)?;
+                    return Err(error);
+                }
+                journal.advance(request, State::Uploading, None)?;
                 let upload = api
                     .upload(
                         &recipient.key,
@@ -260,10 +297,19 @@ impl Direction<'_> {
                 (upload.id, !upload.duplicate)
             }
             Duplicate::Found(id) => (id, false),
-            Duplicate::Trashed => unreachable!("trashed matches are held before journaling"),
+            Duplicate::Trashed => unreachable!("trashed matches are held before delivery"),
         };
         drop(media);
         self.confirm(request, destination, new, None)
+    }
+
+    fn prepare_original(&self, source: &AssetDetails) -> Result<PreparedMedia, DeliveryError> {
+        let download = self.api.original(&self.sender.key, &source.asset.id)?;
+        let spool = Spool::download(download, &source.asset.kind)?;
+        if spool.checksum != source.checksum {
+            return Err(DeliveryError::Hold("source checksum mismatch"));
+        }
+        spool.classify(source).map_err(DeliveryError::Hold)
     }
 
     fn recover(&self, request: &mut Request, selected: Option<&Asset>) -> Outcome {
@@ -271,6 +317,12 @@ impl Direction<'_> {
             return self.close_absent(request);
         };
         match request.state {
+            State::Pending
+                if request.destination.is_none()
+                    && request.motion_upload == MotionUpload::NotStarted =>
+            {
+                return self.review(request, "review: duplicate lookup outcome uncommitted");
+            }
             State::Cleaning => {
                 return self.review(
                     request,
@@ -298,6 +350,21 @@ impl Direction<'_> {
                 request,
                 "review: source selection changed since delivery intent",
             );
+        }
+        if matches!(request.state, State::Uploading | State::Confirmed)
+            && selected.kind == "IMAGE"
+            && !selected.is_edited
+            && selected.live_photo_video_id.is_none()
+        {
+            let source = self.api.asset(&self.sender.key, &selected.id)?;
+            if !matches_source(&source, &request.intent) {
+                return Err(DeliveryError::Hold(
+                    "source identity, content or metadata changed",
+                ));
+            }
+            self.prepare_original(&source)?
+                .verify_frames()
+                .map_err(DeliveryError::Hold)?;
         }
         match request.state {
             State::Pending => self.deliver(selected, Some(request)),
@@ -363,6 +430,16 @@ impl Direction<'_> {
     }
 
     fn clean(&self, request: &mut Request) -> Outcome {
+        if self.journal.has_recoverable_peer(&request.intent)?
+            && checked_album(self.api, self.sender)?
+                .album_thumbnail_asset_id
+                .as_ref()
+                == Some(&request.intent.source.id)
+        {
+            return Err(DeliveryError::Hold(
+                "cover deferred while a peer delivery can recover",
+            ));
+        }
         self.journal.advance(request, State::Cleaning, None)?;
         let validation = recheck_source(self.api, self.sender, &request.intent).and_then(|start| {
             // A re-add during the source reads must not turn this DELETE into cleanup of a new selection.
@@ -550,7 +627,7 @@ fn recheck_source(api: &Immich, sender: &Account, intent: &Intent) -> Result<Alb
     Ok(start)
 }
 
-fn matches_source(current: &crate::immich::AssetDetails, intent: &Intent) -> bool {
+fn matches_source(current: &AssetDetails, intent: &Intent) -> bool {
     current.asset == intent.source
         && current.checksum == intent.source_checksum()
         && current.file_created_at == intent.capture
@@ -670,5 +747,28 @@ fn blocked_reason(item: &Asset, sender: &Account) -> Option<&'static str> {
         Some("unsupported asset type")
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_budget_admits_exact_reserve_but_not_one_millisecond_late() {
+        let start = Instant::now();
+        let budget = ApplyBudget {
+            cutoff: start + Duration::from_secs(900),
+        };
+        for (elapsed, reserve) in [
+            (600, STILL_RESERVE),
+            (450, VIDEO_RESERVE),
+            (150, LIVE_PAIR_RESERVE),
+        ] {
+            let boundary = start + Duration::from_secs(elapsed);
+            assert!(budget.allows_upload(boundary, reserve));
+            assert!(!budget.allows_upload(boundary + Duration::from_millis(1), reserve));
+        }
+        assert!(!budget.allows_upload(start + Duration::from_secs(451), VIDEO_RESERVE));
     }
 }

@@ -13,7 +13,7 @@ printf '%s\n' "$rendered" | yq -s -e '
     (.ConfigMap.data["config.json"] | fromjson) as $config | "immich-partner-sync" as $name |
     $cron.schedule == "*/5 * * * *" and
     $cron.concurrencyPolicy == "Forbid" and $cron.suspend == true and
-    $cron.startingDeadlineSeconds > 0 and $job.activeDeadlineSeconds > 0 and
+    $cron.startingDeadlineSeconds > 0 and $job.activeDeadlineSeconds == 1200 and
     $job.backoffLimit == 0 and $pod.restartPolicy == "Never" and
     $pod.automountServiceAccountToken == false and $pod.securityContext.runAsNonRoot == true and
     $pod.securityContext.runAsUser == 65532 and $pod.securityContext.runAsGroup == 65532 and
@@ -25,6 +25,7 @@ printf '%s\n' "$rendered" | yq -s -e '
     $container.resources.requests["ephemeral-storage"] == "1536Mi" and
     $container.resources.limits["ephemeral-storage"] == "2Gi" and
     $config.server_url == "https://immich.example.com" and
+    $config.apply_budget_seconds == 900 and
     $config.journal_path == "/var/lib/immich-partner-sync/delivery.sqlite" and
     $config.account_a.api_key_file == "/run/secrets/immich-partner-sync/a" and
     $config.account_b.api_key_file == "/run/secrets/immich-partner-sync/b" and

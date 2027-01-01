@@ -9,8 +9,10 @@ mod media;
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Instant;
 
 fn main() -> ExitCode {
+    let started = Instant::now();
     let args: Vec<_> = env::args_os().skip(1).collect();
     let (path, apply) = match args.as_slice() {
         [flag, path] if flag == "--config" => (path, false),
@@ -47,7 +49,7 @@ fn main() -> ExitCode {
     } else {
         None
     };
-    match delivery::run(&config, journal.as_ref()) {
+    match delivery::run(&config, journal.as_ref(), started) {
         Ok(()) => ExitCode::SUCCESS,
         Err(()) => ExitCode::FAILURE,
     }

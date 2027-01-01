@@ -8,7 +8,7 @@ After verifying a delivery, the job removes only the Send album entry. It never 
 
 ## Run a dry-run
 
-Create a private album in each account on the same server. Do not share either album or create public links to it. The name is for your convenience. The job uses the album IDs.
+Create a private album in each account on the same server. Do not share either album or create public links to it. Name both albums exactly `Send`. The job looks them up by their configured IDs and checks the name.
 
 On Linux, build the binary with a current Rust toolchain (tested with Rust 1.98):
 
@@ -79,7 +79,7 @@ Before removing a Send entry, delivery verifies the copy's owner, checksum and a
 
 An exact byte match already on the recipient's timeline counts as delivered. For edited items that means a match for the rendered JPEG, not the sender's original. The job leaves the recipient's edits and date alone.
 
-For videos, FFmpeg must decode two frames from the original before upload and from Immich's recipient playback before cleanup, even for an existing match. The probe limits pixel count, memory allocations and run time. If playback is not ready, the request stays in Send until a later run can verify it.
+Before checking for an existing match or uploading, FFmpeg must decode one frame from an unedited standalone JPEG or PNG and two frames from a standalone video. For videos, FFmpeg must also decode two frames from Immich's recipient playback before cleanup, even for an existing match. The probe limits pixel count, memory allocations and run time. If playback is not ready, the request stays in Send until a later run can verify it.
 
 ### Live Photos
 
@@ -107,13 +107,17 @@ Immich has no conditional upload or album removal. A cancellation can race the l
 
 ### After an interruption
 
-- Before verifying an existing match, the job records its asset ID (both IDs for a Live Photo). If the match disappears or changes, the same request cannot upload a replacement. Upgrading an older journal puts ambiguous pending requests without a motion upload record on hold for review.
+- Before checking for duplicates, the job records the request. If the lookup is interrupted, fails, or finds a match the job cannot record, a later run holds the selection for review instead of uploading. The job records the ID of an existing match (both IDs for a Live Photo) before verifying it. If that match disappears or changes, the same request cannot upload a replacement.
+- Upgrading to journal format 5 puts pending requests with neither a recorded match nor a Live Photo motion upload record on hold for review. Older binaries cannot open a format-5 journal. Do not downgrade it: older binaries can treat an interrupted lookup as permission to upload.
 - An unconfirmed upload can be recovered only by verifying a matching recipient copy. If the match is missing, changed or unverifiable, the run leaves the item pending instead of uploading again. A recorded duplicate response lets the run accept an exact timeline match without requiring the recipient’s current edits or capture time to match. Without that response, new-upload verification still applies.
-- Once delivery is confirmed, later runs only check and clean up the Send entry. Deleting the recipient copy during this window does not cause a replacement upload.
+- Before verifying an interrupted upload or cleaning up a confirmed Send entry for an unedited standalone still, the job downloads the source original again, checks its checksum against the journal, and verifies that FFmpeg can decode one frame. A still that fails these checks stays in Send.
+- Once delivery is confirmed, recovery does not recheck the recipient copy. Deleting it during this window does not cause a replacement upload.
 - If a cleanup result was lost, observed absence closes the request. If the entry is still present, it may have been re-added and is held for review. Only an explicit per-entry permission denial can retry cleanup automatically, and the selection must still match the journal.
 - After cleanup completes, adding the item to Send again starts a new request. For an item held for review, inspect both accounts, then remove the Send entry and let an apply run observe its absence before re-adding it, if you intend to send it again.
 
-Apply recovers journaled requests before starting new ones. Among new requests it processes the current cover first because clearing it can change Immich’s album revision. If the cover refresh fails, remaining new requests in that direction wait for the next run.
+Apply recovers journaled requests before starting new ones. It tries non-cover recoveries first because clearing the cover can change Immich’s album revision. A delivered cover stays in Send while another request from that revision can still recover. If that request stays on hold, the cover stays in Send until the hold resolves or the selection is canceled.
+
+Among new requests, apply processes the current cover first. If the cover refresh fails, remaining new requests in that direction wait for the next run.
 
 See [contract tests](tests/integration/README.md) for the disposable test environment.
 

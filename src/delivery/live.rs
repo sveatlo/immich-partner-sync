@@ -3,8 +3,9 @@ use crate::journal::{MotionSource, MotionUpload};
 use crate::media::PreparedMedia;
 
 use super::{
-    Account, Album, Asset, DeliveryError, Direction, Duplicate, Immich, Intent, Outcome, Request,
-    Spool, State, UploadKind, recheck_album, recheck_source, valid_id,
+    Account, Album, Asset, DeliveryError, Direction, Duplicate, Immich, Intent, LIVE_PAIR_RESERVE,
+    Outcome, Request, Spool, State, UploadKind, VIDEO_RESERVE, recheck_album, recheck_source,
+    valid_id,
 };
 
 const COLLISION: &str = "recipient Live Photo has a partial or changed checksum match";
@@ -47,23 +48,17 @@ impl Direction<'_> {
             source_location,
             motion: Some(motion),
         };
-        let matches = self.pair_matches(&intended)?;
-        let mut fresh;
+        let fresh = pending.is_none();
+        let mut new_request;
         let request = match pending {
             Some(request) if request.intent == intended => request,
             Some(request) => return self.review(request, "review: Live Photo intent changed"),
             None => {
-                if !matches!(
-                    matches,
-                    [Duplicate::Absent, Duplicate::Absent]
-                        | [Duplicate::Found(_), Duplicate::Found(_)]
-                ) {
-                    return Err(DeliveryError::Hold(COLLISION));
-                }
-                fresh = self.journal.start(intended)?;
-                &mut fresh
+                new_request = self.journal.start(intended)?;
+                &mut new_request
             }
         };
+        let matches = self.pair_matches(&request.intent)?;
         let motion_id = match (matches, &request.motion_upload) {
             ([Duplicate::Found(still), Duplicate::Found(motion)], receipt) => {
                 if let Some(previous) = &request.destination {
@@ -83,6 +78,10 @@ impl Direction<'_> {
             }
             ([Duplicate::Absent, Duplicate::Absent], MotionUpload::NotStarted) => {
                 if let Err(error) = self.recheck_live_source(&request.intent) {
+                    self.journal.advance(request, State::Cleaned, None)?;
+                    return Err(error);
+                }
+                if let Err(error) = self.require_upload_time(LIVE_PAIR_RESERVE) {
                     self.journal.advance(request, State::Cleaned, None)?;
                     return Err(error);
                 }
@@ -116,12 +115,18 @@ impl Direction<'_> {
                     "cannot verify interrupted motion is unclaimed",
                 ));
             }
-            _ => return Err(DeliveryError::Hold(COLLISION)),
+            _ => {
+                if fresh {
+                    self.journal.advance(request, State::Cleaned, None)?;
+                }
+                return Err(DeliveryError::Hold(COLLISION));
+            }
         };
         drop(motion_media);
         let album = recheck_source(self.api, self.sender, &request.intent)?;
         self.check_recipient_motion(&request.intent, &motion_id)?;
         recheck_album(self.api, self.sender, &album)?;
+        self.require_upload_time(VIDEO_RESERVE)?;
         self.journal.advance(request, State::Uploading, None)?;
         let upload = self
             .api

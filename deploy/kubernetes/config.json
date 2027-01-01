@@ -1,5 +1,6 @@
 {
   "server_url": "https://immich.example.com",
+  "apply_budget_seconds": 900,
   "journal_path": "/var/lib/immich-partner-sync/delivery.sqlite",
   "account_a": {
     "user_id": "00000000-0000-4000-8000-000000000001",

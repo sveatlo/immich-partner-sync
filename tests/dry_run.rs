@@ -291,6 +291,25 @@ fn rejects_ambiguous_routes_and_unsafe_configuration() {
 }
 
 #[test]
+fn rejects_invalid_apply_budgets_before_http() {
+    let files = Files::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut config = files.config(&format!("http://{}", listener.local_addr().unwrap()));
+    config["journal_path"] = json!(files.0.join("journal.sqlite"));
+    for budget in [json!(0), json!(-1), json!("900")] {
+        config["apply_budget_seconds"] = budget;
+        let output = files.run(&config, &["--apply"]);
+        assert_eq!(output.status.code(), Some(2), "{:?}", text(&output));
+        assert!(text(&output).1.contains("config: invalid config JSON"));
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
 fn refuses_both_routes_if_either_key_has_the_wrong_identity() {
     let output = serve(vec![identity(KEY_A, A), identity(KEY_B, A)], &[]);
     assert_eq!(output.status.code(), Some(1));
@@ -398,6 +417,35 @@ fn rejects_out_of_scope_rows_even_when_the_count_matches() {
         assert!(stdout.contains("B->A dry-run"));
         assert!(stderr.contains("A->B skipped: unstable selection"));
     }
+}
+
+#[test]
+fn correct_private_album_with_wrong_name_skips_only_that_route() {
+    let mut replies = vec![
+        identity(KEY_A, A),
+        identity(KEY_B, B),
+        Reply::json(
+            format!("GET /api/albums/{ALBUM_A}"),
+            KEY_A,
+            json!({
+                "id":ALBUM_A, "albumName":"To Share", "assetCount":0,
+                "updatedAt":"2026-01-01T00:00:00.000Z", "shared":false,
+                "hasSharedLink":false, "albumUsers":[{"role":"owner","user":{"id":A}}]
+            }),
+        ),
+    ];
+    replies.extend(reverse_empty());
+    let output = serve(replies, &["--dry-run"]);
+    let (stdout, stderr) = text(&output);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr.trim(),
+        "A->B skipped: not a private Send album for this account"
+    );
+    assert_eq!(
+        stdout.trim(),
+        "B->A dry-run: 0 potential candidates, 0 blocked"
+    );
 }
 
 #[test]

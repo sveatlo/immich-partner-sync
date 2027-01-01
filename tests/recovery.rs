@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 
@@ -46,7 +47,7 @@ struct World {
     uploaded_gps: bool,
     pickup_album_reads: usize,
     copies: [Option<&'static str>; 2],
-    bad_capture: bool,
+    bad_capture: [bool; 2],
     duplicate_upload: bool,
     replacement_match: bool,
     first_album: Option<&'static str>,
@@ -87,6 +88,7 @@ enum Mutation {
 enum Stop {
     FirstAlbum,
     BeforeIntent,
+    DuplicateLookup,
     BeforeUpload,
     PickupAlbum,
     UploadInFlight,
@@ -133,7 +135,7 @@ impl World {
             uploaded_gps: false,
             pickup_album_reads: 0,
             copies: [None; 2],
-            bad_capture: false,
+            bad_capture: [false; 2],
             duplicate_upload: false,
             replacement_match: false,
             first_album: None,
@@ -288,7 +290,7 @@ impl World {
     }
 
     fn asset(&self, i: usize, source: bool) -> Value {
-        let date = if !source && self.bad_capture {
+        let date = if !source && self.bad_capture[i] {
             "2010-03-04T05:06:07.000Z"
         } else {
             CAPTURE
@@ -378,6 +380,9 @@ impl World {
                 json!({"assets":{"count":items.len(),"items":items,"nextCursor":null,"nextPage":null}})
             }
             path if source && path.ends_with("/original?edited=false") => {
+                if stop == Some(Stop::BeforeIntent) {
+                    return kill(child);
+                }
                 let i = indexed(&SOURCES).unwrap();
                 req.reply(status, &self.bytes[i]);
                 return false;
@@ -398,7 +403,7 @@ impl World {
             }
             "POST /api/assets/bulk-upload-check" => {
                 assert!(!source);
-                if stop == Some(Stop::BeforeIntent) {
+                if stop == Some(Stop::DuplicateLookup) {
                     return kill(child);
                 }
                 let body = req.json();
@@ -709,6 +714,174 @@ fn log(output: &Output) -> String {
 
 fn ok(output: Output) {
     assert!(output.status.success(), "{}", log(&output));
+}
+
+#[test]
+fn insufficient_apply_budget_defers_fresh_upload_until_next_run() {
+    for (mut world, seconds, expected_uploads) in
+        [(World::new(), 299, [1, 0]), (World::live(), 749, [1, 1])]
+    {
+        world.configure(|config| config["apply_budget_seconds"] = json!(seconds));
+        let output = world.run(None);
+        assert!(
+            output.status.success(),
+            "budget {seconds}: {}",
+            log(&output)
+        );
+        assert!(
+            log(&output).contains(&format!(
+                "A->B {} pending: not enough apply time to start upload",
+                SOURCES[0]
+            )),
+            "{}",
+            log(&output)
+        );
+        assert_eq!(world.uploads, [0, 0]);
+        assert_eq!(world.cleanup, [0, 0]);
+        assert!(world.selected[0]);
+
+        world.configure(|config| {
+            config
+                .as_object_mut()
+                .unwrap()
+                .remove("apply_budget_seconds");
+        });
+        ok(world.run(None));
+        assert_eq!(world.uploads, expected_uploads);
+        assert_eq!(world.cleanup, [1, 0]);
+        assert!(!world.selected[0]);
+    }
+}
+
+#[test]
+fn standalone_video_defers_before_upload_with_449_seconds() {
+    let mut world = World::video();
+    world.configure(|config| config["apply_budget_seconds"] = json!(449));
+    let output = world.run(None);
+    assert!(
+        log(&output).contains(&format!(
+            "A->B {} pending: not enough apply time to start upload",
+            SOURCES[1]
+        )),
+        "{}",
+        log(&output)
+    );
+    ok(output);
+    assert_eq!(world.uploads, [0, 0]);
+    assert_eq!(world.cleanup, [0, 0]);
+    assert!(world.selected[1]);
+
+    world.configure(|config| {
+        config
+            .as_object_mut()
+            .unwrap()
+            .remove("apply_budget_seconds");
+    });
+    ok(world.run(None));
+    assert_eq!(world.uploads, [0, 1]);
+    assert_eq!(world.cleanup, [0, 1]);
+    assert!(!world.selected[1]);
+}
+
+fn damaged_jpeg() -> Vec<u8> {
+    let fixture = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x96",
+            "-frames:v",
+            "1",
+            "-threads",
+            "1",
+            "-c:v",
+            "mjpeg",
+            "-f",
+            "image2pipe",
+            "pipe:1",
+        ])
+        .output()
+        .unwrap();
+    assert!(fixture.status.success(), "{}", log(&fixture));
+    let mut jpeg = fixture.stdout;
+    let scan_header = jpeg
+        .windows(2)
+        .position(|bytes| bytes == [0xff, 0xda])
+        .unwrap()
+        + 2;
+    let header_len = u16::from_be_bytes(jpeg[scan_header..scan_header + 2].try_into().unwrap());
+    let scan_cutoff = scan_header + usize::from(header_len) + 100;
+    assert!(scan_cutoff < jpeg.len() - 2);
+    let end_marker: [u8; 2] = jpeg[jpeg.len() - 2..].try_into().unwrap();
+    assert_eq!(end_marker, [0xff, 0xd9]);
+    jpeg.truncate(scan_cutoff);
+    jpeg.extend(end_marker);
+    jpeg
+}
+
+#[test]
+fn damaged_standalone_jpeg_is_held_even_if_recipient_matches() {
+    let jpeg = damaged_jpeg();
+    for copy in [None, Some("timeline")] {
+        let mut world = World::new();
+        world.bytes[0] = jpeg.clone();
+        world.hashes[0] = STANDARD.encode(Sha1::digest(&jpeg));
+        world.copies[0] = copy;
+        let output = world.run(None);
+        assert_eq!(world.uploads, [0, 0], "{copy:?}: {}", log(&output));
+        assert_eq!(world.cleanup, [0, 0], "{copy:?}: {}", log(&output));
+        assert!(world.selected[0], "{copy:?}: {}", log(&output));
+        assert!(
+            log(&output).contains("pending: FFmpeg"),
+            "{copy:?}: {}",
+            log(&output)
+        );
+    }
+}
+
+#[test]
+fn legacy_uploading_damaged_jpeg_is_held() {
+    assert_legacy_damaged_jpeg_held(Stop::AfterUpload, "UPLOADING");
+}
+
+#[test]
+fn legacy_confirmed_damaged_jpeg_is_held() {
+    assert_legacy_damaged_jpeg_held(Stop::AfterConfirm, "CONFIRMED");
+}
+
+fn assert_legacy_damaged_jpeg_held(stop: Stop, state: &str) {
+    let mut world = World::new();
+    assert!(!world.run(Some(stop)).status.success());
+    assert_eq!(world.copies[0], Some("timeline"));
+    world.bytes[0] = damaged_jpeg();
+    world.hashes[0] = STANDARD.encode(Sha1::digest(&world.bytes[0]));
+    let db = rusqlite::Connection::open(world.journal_path()).unwrap();
+    downgrade_v4(&db);
+    db.execute_batch("ALTER TABLE request DROP COLUMN motion_upload; PRAGMA user_version = 2;")
+        .unwrap();
+    let journal_state = || {
+        db.query_row("SELECT state FROM request", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(journal_state(), state);
+    db.execute(
+        "UPDATE request SET intent = json_set(intent, '$.checksum', ?1)",
+        [&world.hashes[0]],
+    )
+    .unwrap();
+
+    let output = world.run(None);
+    assert_eq!(world.uploads, [1, 0], "{}", log(&output));
+    assert_eq!(world.cleanup, [0, 0], "{}", log(&output));
+    assert!(world.selected[0]);
+    assert_eq!(journal_state(), state);
+    assert!(log(&output).contains("pending: FFmpeg"), "{}", log(&output));
+    ok(output);
 }
 
 #[test]
@@ -1080,11 +1253,11 @@ fn uncertain_upload_recovery_requires_original_capture_checks() {
     for stop in [Stop::LostUpload, Stop::AfterUpload] {
         let mut world = World::new();
         world.run(Some(stop));
-        world.bad_capture = true;
+        world.bad_capture = [true; 2];
         assert!(!world.run(None).status.success());
         assert!(world.selected[0]);
         world.copies[0] = None;
-        world.bad_capture = false;
+        world.bad_capture = [false; 2];
         assert!(log(&world.run(None)).contains("review"));
         assert_eq!((world.uploads[0], world.cleanup[0]), (1, 0));
     }
@@ -1106,8 +1279,67 @@ fn existing_match(live: bool) -> World {
     world.copies = [Some("timeline"), live.then_some("hidden")];
     world.linked = live;
     world.recipient_still_edited = true;
-    world.bad_capture = true;
+    world.bad_capture = [true; 2];
     world
+}
+
+fn assert_lookup_review(world: &World, db: &rusqlite::Connection) {
+    assert_eq!(world.uploads, [0, 0], "live={}", world.live);
+    assert_eq!(world.cleanup, [0, 0]);
+    assert!(world.selected[0]);
+    let state: String = db
+        .query_row("SELECT state FROM request", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(state, "REVIEW");
+}
+
+#[test]
+fn lookup_write_failure_cannot_recreate_deleted_match() {
+    for live in [false, true] {
+        let mut world = existing_match(live);
+        world.selected[0] = false;
+        ok(world.run(None));
+        world.readd();
+        let db = rusqlite::Connection::open(world.journal_path()).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER blocked_write BEFORE UPDATE ON request
+             WHEN NEW.state = 'PENDING' AND NEW.destination IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;",
+        )
+        .unwrap();
+        let failed = world.run(None);
+        assert_eq!(failed.status.code(), Some(1), "{}", log(&failed));
+        assert!(log(&failed).contains("journal:"));
+        db.execute_batch("DROP TRIGGER blocked_write").unwrap();
+        world.copies = [None; 2];
+        world.linked = false;
+        ok(world.run(None));
+        assert_lookup_review(&world, &db);
+    }
+}
+
+#[test]
+fn interrupted_lookup_cannot_authorize_upload() {
+    for live in [false, true] {
+        let mut world = existing_match(live);
+        let killed = world.run(Some(Stop::DuplicateLookup));
+        assert!(!killed.status.success());
+        let db = rusqlite::Connection::open(world.journal_path()).unwrap();
+        // The server received the lookup but never replied, so the row had to precede the request.
+        let lookup_state: Option<String> = db
+            .query_row(
+                "SELECT state FROM request WHERE destination IS NULL AND motion_upload IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        world.copies = [None; 2];
+        world.linked = false;
+        ok(world.run(None));
+        assert_lookup_review(&world, &db);
+        assert_eq!(lookup_state.as_deref(), Some("PENDING"));
+    }
 }
 
 fn delete_after_failed_confirmation(mut world: World) {
@@ -1163,16 +1395,22 @@ fn match_recovery_pins_both_ids_before_verification_and_preserves_edits() {
 
 #[test]
 fn sqlite_commit_failures_keep_the_correct_recovery_boundary() {
-    for (condition, uploads, present) in [
-        ("NEW.state = 'UPLOADING' AND OLD.state = 'PENDING'", 0, true),
+    for (condition, uploads, present, held_after_restart) in [
+        (
+            "NEW.state = 'UPLOADING' AND OLD.state = 'PENDING'",
+            0,
+            true,
+            true,
+        ),
         (
             "NEW.state = 'UPLOADING' AND NEW.destination IS NOT NULL",
             1,
             true,
+            false,
         ),
-        ("NEW.state = 'CONFIRMED'", 1, true),
-        ("NEW.state = 'CLEANING'", 1, true),
-        ("NEW.state = 'CLEANED'", 1, false),
+        ("NEW.state = 'CONFIRMED'", 1, true, false),
+        ("NEW.state = 'CLEANING'", 1, true, false),
+        ("NEW.state = 'CLEANED'", 1, false, false),
     ] {
         let mut world = World::new();
         world.selected[0] = false;
@@ -1202,8 +1440,12 @@ fn sqlite_commit_failures_keep_the_correct_recovery_boundary() {
             world.copies[0] = None;
         }
         ok(world.run(None));
-        assert_eq!(world.uploads[0], 1, "{condition}");
-        assert!(!world.selected[0], "{condition}");
+        if held_after_restart {
+            assert_lookup_review(&world, &db);
+        } else {
+            assert_eq!(world.uploads[0], 1, "{condition}");
+            assert!(!world.selected[0], "{condition}");
+        }
     }
 }
 
@@ -1310,6 +1552,55 @@ fn canceled_selection_and_one_denied_cleanup_do_not_block_the_batch() {
     assert_eq!(world.uploads, [1, 1]);
 }
 
+fn cover_and_video_await_verification() -> World {
+    let mut world = World::video();
+    world.selected = [true, true];
+    world.cover = Some(0);
+    world.bad_capture = [true, false];
+    world.bad_playback = true;
+    let output = world.run(None);
+    assert!(!output.status.success());
+    assert!(log(&output).contains("capture time"));
+    assert_eq!(world.uploads, [1, 1]);
+    assert_eq!(world.cleanup, [0, 0]);
+    world
+}
+
+#[test]
+fn cover_waits_for_video_playback_recovery() {
+    let mut world = cover_and_video_await_verification();
+    world.bad_capture = [false; 2];
+    let output = world.run(None);
+    assert_eq!(world.uploads, [1, 1]);
+    assert_eq!(world.cleanup, [0, 0]);
+    assert_eq!(world.selected, [true, true]);
+    assert!(log(&output).contains(&format!("{} pending: cover deferred", SOURCES[0])));
+    ok(output);
+
+    world.bad_playback = false;
+    ok(world.run(None));
+    assert_eq!(world.uploads, [1, 1]);
+    assert_eq!(world.cleanup, [1, 1]);
+    assert_eq!(world.selected, [false, false]);
+}
+
+#[test]
+fn cover_does_not_wait_for_review_or_another_revision() {
+    for update in [
+        "UPDATE request SET state = 'REVIEW' WHERE asset = ?1",
+        "UPDATE request SET intent = json_set(intent, '$.album_updated_at', '2026-01-01T00:00:00.000Z') WHERE asset = ?1",
+    ] {
+        let mut world = cover_and_video_await_verification();
+        let db = rusqlite::Connection::open(world.journal_path()).unwrap();
+        assert_eq!(db.execute(update, [SOURCES[1]]).unwrap(), 1);
+        world.bad_capture = [false; 2];
+        ok(world.run(None));
+        assert_eq!(world.uploads, [1, 1]);
+        assert_eq!(world.cleanup, [1, 0]);
+        assert_eq!(world.selected, [false, true]);
+    }
+}
+
 #[test]
 fn cover_refresh_failure_defers_remaining_requests_until_next_run() {
     let mut world = World::new();
@@ -1369,7 +1660,7 @@ fn explicit_upload_duplicate_keeps_recipient_edits_and_date_after_restart() {
     for stop in [None, Some(Stop::AfterUpload)] {
         let mut world = World::new();
         world.duplicate_upload = true;
-        world.bad_capture = true;
+        world.bad_capture = [true; 2];
         let output = world.run(stop);
         if stop.is_some() {
             assert!(!output.status.success());
@@ -1415,7 +1706,7 @@ fn version_one_journal_keeps_existing_upload_intent_and_uses_strict_verification
     assert_eq!(
         db.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
             .unwrap(),
-        4
+        5
     );
     assert_eq!(world.uploads, [1, 0]);
     assert_eq!(world.cleanup, [0, 0]);
@@ -1484,6 +1775,32 @@ fn version_three_unbound_pending_match_cannot_authorize_upload() {
     ok(world.run(None));
     assert_eq!(world.uploads, [0, 0]);
     assert!(world.selected[0]);
+}
+
+#[test]
+fn version_four_unbound_pending_match_cannot_authorize_upload() {
+    for live in [false, true] {
+        let mut world = existing_match(live);
+        world.run(Some(Stop::AfterUpload));
+        let db = rusqlite::Connection::open(world.journal_path()).unwrap();
+        db.execute_batch(
+            "UPDATE request SET destination = NULL, matched_motion = NULL;
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        world.copies = [None; 2];
+        world.linked = false;
+        world.run(Some(Stop::FirstAlbum));
+        let migrated_state: String = db
+            .query_row("SELECT state FROM request", [], |row| row.get(0))
+            .unwrap();
+        let version: i32 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        ok(world.run(None));
+        assert_lookup_review(&world, &db);
+        assert_eq!((version, migrated_state.as_str()), (5, "REVIEW"));
+    }
 }
 
 #[test]
