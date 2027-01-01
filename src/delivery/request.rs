@@ -100,7 +100,7 @@ impl Direction<'_> {
         };
         match request.state {
             State::Pending
-                if request.destination.is_none()
+                if !request.has_pending_recovery_evidence()
                     && request.motion_upload == MotionUpload::NotStarted =>
             {
                 return self.review(request, "review: duplicate lookup outcome uncommitted");

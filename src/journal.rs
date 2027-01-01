@@ -101,6 +101,12 @@ pub struct Request {
     pub matched_motion: Option<String>,
 }
 
+impl Request {
+    pub fn has_pending_recovery_evidence(&self) -> bool {
+        self.destination.is_some() || matches!(self.motion_upload, MotionUpload::Created(_))
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub enum MotionUpload {
     NotStarted,
@@ -307,10 +313,7 @@ impl Journal {
                     && peer.intent.album_updated_at == intent.album_updated_at
                     && match peer.state {
                         State::Uploading | State::Confirmed => true,
-                        State::Pending => {
-                            peer.destination.is_some()
-                                || matches!(peer.motion_upload, MotionUpload::Created(_))
-                        }
+                        State::Pending => peer.has_pending_recovery_evidence(),
                         State::Cleaning | State::Cleaned | State::Review => false,
                     }
             }))
