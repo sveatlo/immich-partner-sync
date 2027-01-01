@@ -1336,28 +1336,166 @@ fn assert_lookup_review(world: &World, db: &rusqlite::Connection) {
     assert_eq!(state, "REVIEW");
 }
 
+fn recorded_match(world: &World) -> (String, Option<String>, Option<String>) {
+    rusqlite::Connection::open(world.journal_path())
+        .unwrap()
+        .query_row(
+            "SELECT state, destination, matched_motion FROM request WHERE asset = ?1",
+            [SOURCES[0]],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn purged_trashed_match_does_not_authorize_replacement() {
+    let mut world = World::new();
+    world.copies[0] = Some("trash");
+    assert!(log(&world.run(None)).contains("recipient match is trashed"));
+    assert_eq!(
+        recorded_match(&world),
+        ("PENDING".into(), Some(COPIES[0].into()), None)
+    );
+    world.copies[0] = None;
+    assert!(log(&world.run(None)).contains("review"));
+    assert_eq!(world.uploads, [0, 0]);
+    assert_eq!(world.cleanup, [0, 0]);
+    assert_eq!(world.selected, [true, false]);
+    assert_eq!(
+        recorded_match(&world),
+        ("REVIEW".into(), Some(COPIES[0].into()), None)
+    );
+    world.run(None);
+    assert_eq!(world.uploads, [0, 0]);
+    assert_eq!(world.cleanup, [0, 0]);
+}
+
+#[test]
+fn only_the_same_trashed_match_can_be_restored() {
+    for replaced in [false, true] {
+        let mut world = World::new();
+        world.copies[0] = Some("trash");
+        assert!(log(&world.run(None)).contains("recipient match is trashed"));
+        world.copies[0] = Some("timeline");
+        world.replacement_match = replaced;
+        let output = world.run(None);
+        assert_eq!(world.uploads, [0, 0]);
+        if replaced {
+            assert!(log(&output).contains("review"));
+            assert_eq!(world.destination_reads, 0);
+            assert_eq!(world.cleanup, [0, 0]);
+            assert_eq!(
+                recorded_match(&world),
+                ("REVIEW".into(), Some(COPIES[0].into()), None)
+            );
+        } else {
+            ok(output);
+            assert_eq!(world.cleanup, [1, 0]);
+            assert!(!world.selected[0]);
+        }
+    }
+}
+
+#[test]
+fn trashed_live_pair_keeps_both_ids_until_restore_or_review() {
+    for trashed in 0..2 {
+        for purged in [false, true] {
+            let mut world = existing_match(true);
+            world.copies[trashed] = Some("trash");
+            assert!(log(&world.run(None)).contains("recipient match is trashed"));
+            assert_eq!(
+                recorded_match(&world),
+                (
+                    "PENDING".into(),
+                    Some(COPIES[0].into()),
+                    Some(COPIES[1].into())
+                )
+            );
+            world.copies[trashed] = if purged {
+                None
+            } else {
+                Some(if trashed == 0 { "timeline" } else { "hidden" })
+            };
+            let output = world.run(None);
+            assert_eq!(world.uploads, [0, 0]);
+            if purged {
+                assert!(log(&output).contains("review"));
+                assert_eq!(world.cleanup, [0, 0]);
+                assert_eq!(
+                    recorded_match(&world),
+                    (
+                        "REVIEW".into(),
+                        Some(COPIES[0].into()),
+                        Some(COPIES[1].into())
+                    )
+                );
+            } else {
+                ok(output);
+                assert_eq!(world.cleanup, [1, 0]);
+                assert!(!world.selected[0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn purging_a_partial_trashed_pair_does_not_authorize_live_upload() {
+    let mut world = World::live();
+    world.copies = [Some("trash"), None];
+    world.run(None);
+    assert_eq!(recorded_match(&world), ("REVIEW".into(), None, None));
+    world.copies = [None; 2];
+    world.run(None);
+    assert_eq!(world.uploads, [0, 0]);
+    assert_eq!(world.cleanup, [0, 0]);
+    assert!(world.selected[0]);
+}
+
+#[test]
+fn removed_trashed_match_hold_allows_intentional_resend() {
+    let mut world = World::new();
+    world.copies[0] = Some("trash");
+    world.run(None);
+    world.copies[0] = None;
+    world.run(None);
+    assert_eq!(recorded_match(&world).0, "REVIEW");
+    world.selected[0] = false;
+    ok(world.run(None));
+    assert_eq!(recorded_match(&world).0, "CLEANED");
+    world.readd();
+    ok(world.run(None));
+    assert_eq!(world.uploads, [1, 0]);
+    assert_eq!(world.cleanup, [1, 0]);
+    assert!(!world.selected[0]);
+}
+
 #[test]
 fn lookup_write_failure_cannot_recreate_deleted_match() {
     for live in [false, true] {
-        let mut world = existing_match(live);
-        world.selected[0] = false;
-        ok(world.run(None));
-        world.readd();
-        let db = rusqlite::Connection::open(world.journal_path()).unwrap();
-        db.execute_batch(
-            "CREATE TRIGGER blocked_write BEFORE UPDATE ON request
+        for trashed in [false, true] {
+            let mut world = existing_match(live);
+            if trashed {
+                world.copies[0] = Some("trash");
+            }
+            world.selected[0] = false;
+            ok(world.run(None));
+            world.readd();
+            let db = rusqlite::Connection::open(world.journal_path()).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER blocked_write BEFORE UPDATE ON request
              WHEN NEW.state = 'PENDING' AND NEW.destination IS NOT NULL
              BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;",
-        )
-        .unwrap();
-        let failed = world.run(None);
-        assert_eq!(failed.status.code(), Some(1), "{}", log(&failed));
-        assert!(log(&failed).contains("journal:"));
-        db.execute_batch("DROP TRIGGER blocked_write").unwrap();
-        world.copies = [None; 2];
-        world.linked = false;
-        ok(world.run(None));
-        assert_lookup_review(&world, &db);
+            )
+            .unwrap();
+            let failed = world.run(None);
+            assert_eq!(failed.status.code(), Some(1), "{}", log(&failed));
+            assert!(log(&failed).contains("journal:"));
+            db.execute_batch("DROP TRIGGER blocked_write").unwrap();
+            world.copies = [None; 2];
+            world.linked = false;
+            ok(world.run(None));
+            assert_lookup_review(&world, &db);
+        }
     }
 }
 

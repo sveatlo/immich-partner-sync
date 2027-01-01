@@ -190,7 +190,16 @@ struct CheckResult {
 pub enum Duplicate {
     Absent,
     Found(String),
-    Trashed,
+    Trashed(String),
+}
+
+impl Duplicate {
+    pub fn match_id(&self) -> Option<&str> {
+        match self {
+            Self::Found(id) | Self::Trashed(id) => Some(id),
+            Self::Absent => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -374,7 +383,7 @@ impl Immich {
                 ("accept", None, None, None) => Duplicate::Absent,
                 ("reject", Some("duplicate"), Some(id), Some(trashed)) if valid_id(&id) => {
                     if trashed {
-                        Duplicate::Trashed
+                        Duplicate::Trashed(id)
                     } else {
                         Duplicate::Found(id)
                     }
