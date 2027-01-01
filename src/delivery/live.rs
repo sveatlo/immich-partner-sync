@@ -3,8 +3,7 @@ use crate::journal::MotionSource;
 use crate::media::PreparedMedia;
 
 use super::{
-    Account, Album, Asset, DeliveryError, Direction, Duplicate, Immich, Intent, Spool,
-    recheck_album, recheck_source, valid_id,
+    Account, Album, Asset, DeliveryError, Direction, Duplicate, Immich, Intent, Spool, valid_id,
 };
 
 pub(super) struct PreparedLive {
@@ -71,11 +70,6 @@ impl Direction<'_> {
                 (&motion.asset.id, &motion.checksum),
             ],
         )?)
-    }
-
-    pub(super) fn recheck_live_source(&self, intent: &Intent) -> Result<(), DeliveryError> {
-        let album = recheck_source(self.api, self.sender, intent)?;
-        recheck_album(self.api, self.sender, &album).map(|_| ())
     }
 
     pub(super) fn check_recipient_motion(

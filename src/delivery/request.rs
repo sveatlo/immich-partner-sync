@@ -4,8 +4,7 @@ use crate::journal::{JournalError, MotionUpload, Request, State};
 use super::live::PreparedLive;
 use super::{
     Album, Asset, DeliveryError, Direction, Duplicate, LIVE_PAIR_RESERVE, Outcome, STILL_RESERVE,
-    VIDEO_RESERVE, blocked_reason, checked_album, matches_source, recheck_album, recheck_source,
-    verify_delivery,
+    VIDEO_RESERVE, blocked_reason, checked_album, matches_source, recheck_source, verify_delivery,
 };
 
 const COLLISION: &str = "recipient Live Photo has a partial or changed checksum match";
@@ -232,7 +231,7 @@ impl Direction<'_> {
                 return self.review(request, "review: partial trashed Live Photo pair");
             }
             ([Duplicate::Absent, Duplicate::Absent], MotionUpload::NotStarted) => {
-                if let Err(error) = self.recheck_live_source(&request.intent) {
+                if let Err(error) = self.recheck_source_and_album(&request.intent, None) {
                     self.journal.advance(request, State::Cleaned, None)?;
                     return Err(error);
                 }
@@ -283,9 +282,7 @@ impl Direction<'_> {
             }
         };
         drop(motion_media);
-        let album = recheck_source(self.api, self.sender, &request.intent)?;
-        self.check_recipient_motion(&request.intent, &motion_id)?;
-        recheck_album(self.api, self.sender, &album)?;
+        self.recheck_source_and_album(&request.intent, Some(&motion_id))?;
         self.require_upload_time(VIDEO_RESERVE)?;
         self.journal.advance(request, State::Uploading, None)?;
         let upload = self
@@ -364,18 +361,18 @@ impl Direction<'_> {
 
     fn clean(&self, request: &mut Request) -> Outcome {
         self.journal.advance(request, State::Cleaning, None)?;
-        let validation = recheck_source(self.api, self.sender, &request.intent).and_then(|start| {
-            // A re-add during the source reads must not turn this DELETE into cleanup of a new selection.
-            let final_album = recheck_album(self.api, self.sender, &start)?;
-            if final_album.album_thumbnail_asset_id.as_ref() == Some(&request.intent.source.id)
-                && self.journal.has_recoverable_peer(&request.intent)?
-            {
-                return Err(DeliveryError::Hold(
-                    "cover deferred while a peer delivery can recover",
-                ));
-            }
-            Ok(())
-        });
+        let validation = self
+            .recheck_source_and_album(&request.intent, None)
+            .and_then(|final_album| {
+                if final_album.album_thumbnail_asset_id.as_ref() == Some(&request.intent.source.id)
+                    && self.journal.has_recoverable_peer(&request.intent)?
+                {
+                    return Err(DeliveryError::Hold(
+                        "cover deferred while a peer delivery can recover",
+                    ));
+                }
+                Ok(())
+            });
         if let Err(error) = validation {
             self.journal.advance(request, State::Confirmed, None)?;
             return Err(error);
