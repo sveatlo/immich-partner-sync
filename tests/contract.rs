@@ -92,9 +92,9 @@ fn scheduled_apply_delivers_both_ways_and_holds_an_orphan() {
     let clock = a.session.get(&format!("assets/{sent_photo}"));
     assert_eq!(clock["fileCreatedAt"], "2024-01-31T23:10:00.000Z");
     assert_eq!(clock["localDateTime"], "2024-02-01T01:10:00.000Z");
-    let send_a = a.session.album("Send", &[&sent_photo, &orphan_id]);
-    let send_b = b.session.album("Send", &[&sent_video]);
-    let unrelated = a.session.album("Unrelated", &[&sent_photo]);
+    let send_a = a.session.album("To share", &[&sent_photo, &orphan_id]);
+    let send_b = b.session.album("Odoslať", &[&sent_video]);
+    let unrelated = a.session.album("Send", &[&sent_photo]);
     let config = apply_config(&stack, &a, &b, &send_a, &send_b);
     scheduled_apply(&config);
     assert_eq!(
@@ -936,7 +936,7 @@ fn scheduled_dry_run(
     assert!(
         String::from_utf8(blocked.stderr)
             .unwrap()
-            .contains("not a private Send album")
+            .contains("not the configured private album")
     );
     a.session.expect(
         Method::DELETE,

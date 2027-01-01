@@ -236,7 +236,7 @@ impl Scenario {
         let response = match request.as_str() {
             "GET /api/users/me" => json!({"id":user}),
             req if req == format!("GET /api/albums/{album}") => {
-                json!({"id":album,"albumName":"Send","albumUsers":[{"role":"owner","user":{"id":user}}],
+                json!({"id":album,"albumName":"Family picks","albumUsers":[{"role":"owner","user":{"id":user}}],
                     "shared":source && self.case == Case::Shared && self.checks > 0,"hasSharedLink":false,
                     "assetCount":usize::from(source && self.selected),"updatedAt":"2026-01-01T00:00:00.000Z"})
             }

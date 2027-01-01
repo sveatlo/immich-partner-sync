@@ -1,6 +1,6 @@
 # Immich Partner Sync
 
-Give another Immich user an independent copy of selected photos and videos. Each person adds items to a private **Send** album. One run checks both albums and, in apply mode, delivers copies to the other person's timeline at the original capture time.
+Give another Immich user an independent copy of selected photos and videos. Each person adds items to a private album of their choice. This guide calls it the **Send album**. One run checks both albums and, in apply mode, delivers copies to the other person's timeline at the original capture time.
 
 After verifying a delivery, the job removes only the Send album entry. It never deletes library assets or propagates later edits and deletions. If it cannot verify a selection or delivery, the entry stays in Send. This is a one-shot command, not a background service.
 
@@ -8,7 +8,7 @@ After verifying a delivery, the job removes only the Send album entry. It never 
 
 ## Run a dry-run
 
-Create a private album in each account on the same server. Do not share either album or create public links to it. Name both albums exactly `Send`. The job looks them up by their configured IDs and checks the name.
+Choose a private album in each account on the same server. The albums can have any names, and the names can differ. Set each account’s `send_album_id` to its album’s ID. The account must be the album’s sole member and owner. Do not create shared links to either album.
 
 On Linux, build the binary with a current Rust toolchain (tested with Rust 1.98):
 
@@ -17,14 +17,17 @@ cargo build --locked --release
 ./target/release/immich-partner-sync --config /etc/immich-partner-sync/config.json
 ```
 
-Or run the container with your configuration and key files mounted read-only. The container runs as UID and GID 65532, so grant that user read access to the mounted files.
+Or build the container from this checkout. The published `0.1.1` and `0.2.0` images still require the name `Send`.
+
+Mount your configuration and key files read-only. The container runs as UID and GID 65532, so grant that user read access to the mounted files.
 
 ```sh
+docker build -t immich-partner-sync:local .
 docker run --rm --read-only --cap-drop ALL \
   --tmpfs /scratch:uid=65532,gid=65532,mode=0700,noexec \
   -v "$PWD/config.json:/etc/immich-partner-sync/config.json:ro" \
   -v "$PWD/secrets:/run/secrets/immich-partner-sync:ro" \
-  ghcr.io/sveatlo/immich-partner-sync:0.1.1
+  immich-partner-sync:local
 ```
 
 ## Configuration
