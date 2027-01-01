@@ -8,7 +8,7 @@ After verifying a delivery, the job removes only the Send album entry. It never 
 
 ## Run a dry-run
 
-Create a private album in each account on the same server. Do not share either album or create public links to it. The name is for your convenience. The job uses the album IDs.
+Create a private album in each account on the same server. Do not share either album or create public links to it. Name both albums exactly `Send`. The job looks them up by their configured IDs and checks the name.
 
 On Linux, build the binary with a current Rust toolchain (tested with Rust 1.98):
 

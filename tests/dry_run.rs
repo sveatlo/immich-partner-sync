@@ -420,6 +420,35 @@ fn rejects_out_of_scope_rows_even_when_the_count_matches() {
 }
 
 #[test]
+fn correct_private_album_with_wrong_name_skips_only_that_route() {
+    let mut replies = vec![
+        identity(KEY_A, A),
+        identity(KEY_B, B),
+        Reply::json(
+            format!("GET /api/albums/{ALBUM_A}"),
+            KEY_A,
+            json!({
+                "id":ALBUM_A, "albumName":"To Share", "assetCount":0,
+                "updatedAt":"2026-01-01T00:00:00.000Z", "shared":false,
+                "hasSharedLink":false, "albumUsers":[{"role":"owner","user":{"id":A}}]
+            }),
+        ),
+    ];
+    replies.extend(reverse_empty());
+    let output = serve(replies, &["--dry-run"]);
+    let (stdout, stderr) = text(&output);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr.trim(),
+        "A->B skipped: not a private Send album for this account"
+    );
+    assert_eq!(
+        stdout.trim(),
+        "B->A dry-run: 0 potential candidates, 0 blocked"
+    );
+}
+
+#[test]
 fn rejects_album_changes_redirects_and_oversized_streamed_responses() {
     let mut changed = album(KEY_A, ALBUM_A, A, 2);
     changed.body = changed.body.replace("2026-01-01", "2026-01-02");
