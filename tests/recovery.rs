@@ -1444,7 +1444,12 @@ fn trashed_live_pair_keeps_both_ids_until_restore_or_review() {
 fn purging_a_partial_trashed_pair_does_not_authorize_live_upload() {
     let mut world = World::live();
     world.copies = [Some("trash"), None];
-    world.run(None);
+    let first = world.run(None);
+    assert!(
+        log(&first).contains("review: partial trashed Live Photo pair"),
+        "{}",
+        log(&first)
+    );
     assert_eq!(recorded_match(&world), ("REVIEW".into(), None, None));
     world.copies = [None; 2];
     world.run(None);

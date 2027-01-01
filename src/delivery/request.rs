@@ -230,7 +230,7 @@ impl Direction<'_> {
                 return self.review(request, "review: recipient pair missing");
             }
             ([Duplicate::Trashed(_), _] | [_, Duplicate::Trashed(_)], MotionUpload::NotStarted) => {
-                return self.review(request, COLLISION);
+                return self.review(request, "review: partial trashed Live Photo pair");
             }
             ([Duplicate::Absent, Duplicate::Absent], MotionUpload::NotStarted) => {
                 if let Err(error) = self.recheck_live_source(&request.intent) {
