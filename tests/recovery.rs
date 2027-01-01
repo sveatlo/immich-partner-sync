@@ -1820,6 +1820,40 @@ fn cover_and_video_await_verification() -> World {
 }
 
 #[test]
+fn cover_waits_only_for_pending_peer_with_motion_creation_evidence() {
+    for (stop, holds) in [(Stop::AfterUpload, true), (Stop::LostUpload, false)] {
+        let mut world = World::live();
+        assert!(!world.run(Some(stop)).status.success());
+        assert_eq!(world.uploads, [0, 1]);
+        let db = rusqlite::Connection::open(world.journal_path()).unwrap();
+        let (state, motion): (String, String) = db
+            .query_row(
+                "SELECT state, motion_upload FROM request WHERE asset = ?1",
+                [SOURCES[0]],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "PENDING");
+        assert_eq!(motion, if holds { COPIES[1] } else { "" });
+        drop(db);
+        world.live = false;
+        world.selected = [true, true];
+        world.visibility = ["hidden", "timeline"];
+        world.cover = Some(1);
+        world.copies[1] = None;
+        let output = world.run(None);
+        assert_eq!(world.uploads, [0, 2]);
+        assert_eq!(world.cleanup, [0, usize::from(!holds)]);
+        assert_eq!(world.selected, [true, holds]);
+        assert_eq!(
+            log(&output).contains("cover deferred while a peer delivery can recover"),
+            holds
+        );
+        ok(output);
+    }
+}
+
+#[test]
 fn cleanup_uses_final_cover_before_checking_peers() {
     for (initial, final_cover, cleanup, selected) in [
         (None, Some(0), [0, 0], [true, true]),
