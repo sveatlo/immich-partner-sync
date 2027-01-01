@@ -57,6 +57,7 @@ struct World {
     uploads: [usize; 2],
     cleanup: [usize; 2],
     refuse: bool,
+    absent_at_cleanup: bool,
     cancel_on_check: bool,
     destination_reads: usize,
     video: bool,
@@ -145,6 +146,7 @@ impl World {
             uploads: [0; 2],
             cleanup: [0; 2],
             refuse: false,
+            absent_at_cleanup: false,
             cancel_on_check: false,
             destination_reads: 0,
             video: false,
@@ -586,7 +588,11 @@ impl World {
                     return kill(child);
                 }
                 self.cleanup[i] += 1;
-                if self.refuse && i == 0 {
+                if self.absent_at_cleanup {
+                    assert!(self.selected[i]);
+                    self.selected[i] = false;
+                    json!([{"id":SOURCES[i],"success":false,"error":"not_found"}])
+                } else if self.refuse && i == 0 {
                     json!([{"id":SOURCES[i],"success":false,"error":"no_permission"}])
                 } else {
                     assert!(self.selected[i]);
@@ -924,6 +930,43 @@ fn live_photo_lost_motion_response_never_authorizes_linking() {
     assert_eq!(world.uploads, [0, 1]);
     ok(world.run(None));
     assert_eq!(world.uploads, [0, 1]);
+    assert!(world.selected[0]);
+}
+
+#[test]
+fn live_photo_motion_receipt_commit_failure_never_authorizes_still() {
+    let mut world = World::live();
+    world.selected[0] = false;
+    ok(world.run(None));
+    world.readd();
+    let db = rusqlite::Connection::open(world.journal_path()).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER blocked_write BEFORE UPDATE ON request
+         WHEN OLD.motion_upload = '' AND NEW.motion_upload = '{}'
+         BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;",
+        COPIES[1]
+    ))
+    .unwrap();
+    let failed = world.run(None);
+    assert_eq!(failed.status.code(), Some(1), "{}", log(&failed));
+    assert!(log(&failed).contains("journal:"));
+    assert_eq!(world.copies, [None, Some("hidden")]);
+    assert_eq!(world.uploads, [0, 1]);
+    assert_eq!(world.cleanup, [0, 0]);
+    assert!(world.selected[0]);
+    let receipt = db
+        .query_row(
+            "SELECT state, motion_upload FROM request WHERE sender = ?1 AND asset = ?2",
+            [A, SOURCES[0]],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .unwrap();
+    assert_eq!(receipt, ("PENDING".to_owned(), Some(String::new())));
+    db.execute_batch("DROP TRIGGER blocked_write").unwrap();
+    ok(world.run(None));
+    assert_eq!(world.copies, [None, Some("hidden")]);
+    assert_eq!(world.uploads, [0, 1]);
+    assert_eq!(world.cleanup, [0, 0]);
     assert!(world.selected[0]);
 }
 
@@ -1467,6 +1510,33 @@ fn confirmed_cleanup_is_independent_of_recipient_deletion_and_can_resume_after_d
         assert_eq!(world.uploads[0], 1);
         assert!(!world.selected[0]);
     }
+}
+
+#[test]
+fn explicit_cleanup_absence_closes_without_another_mutation() {
+    let mut world = World::new();
+    world.absent_at_cleanup = true;
+    let output = world.run(None);
+    assert!(log(&output).contains("closed: selection absent"));
+    ok(output);
+    assert_eq!(world.uploads, [1, 0]);
+    assert_eq!(world.cleanup, [1, 0]);
+    assert!(!world.selected[0]);
+    let db = rusqlite::Connection::open(world.journal_path()).unwrap();
+    let state: String = db
+        .query_row(
+            "SELECT state FROM request WHERE sender = ?1 AND asset = ?2",
+            [A, SOURCES[0]],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(state, "CLEANED");
+    world.absent_at_cleanup = false;
+    world.copies[0] = None;
+    ok(world.run(None));
+    assert_eq!(world.uploads, [1, 0]);
+    assert_eq!(world.cleanup, [1, 0]);
+    assert!(!world.selected[0]);
 }
 
 #[test]
