@@ -75,7 +75,7 @@ impl Direction<'_> {
 
     pub(super) fn recheck_live_source(&self, intent: &Intent) -> Result<(), DeliveryError> {
         let album = recheck_source(self.api, self.sender, intent)?;
-        recheck_album(self.api, self.sender, &album)
+        recheck_album(self.api, self.sender, &album).map(|_| ())
     }
 
     pub(super) fn check_recipient_motion(

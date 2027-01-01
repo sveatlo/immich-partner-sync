@@ -47,17 +47,14 @@ impl Direction<'_> {
             }
         };
         let duplicate = api.check_duplicate(&recipient.key, id, &request.intent.checksum)?;
-        if matches!(duplicate, Duplicate::Trashed) {
-            if request.destination.is_none() {
-                journal.advance(request, State::Cleaned, None)?;
-            }
-            return Err(DeliveryError::Hold("recipient match is trashed"));
-        }
-        match (&duplicate, &request.destination) {
-            (Duplicate::Found(id), None) => journal.record_match(request, id, None)?,
-            (Duplicate::Found(id), Some(previous)) if id == previous => {}
-            (Duplicate::Absent, None) => {}
+        match (duplicate.match_id(), &request.destination) {
+            (Some(id), None) => journal.record_match(request, id, None)?,
+            (Some(id), Some(previous)) if id == previous => {}
+            (None, None) => {}
             _ => return self.review(request, "review: recipient match missing or changed"),
+        }
+        if matches!(duplicate, Duplicate::Trashed(_)) {
+            return Err(DeliveryError::Hold("recipient match is trashed"));
         }
         if let Err(error) = recheck_source(api, sender, &request.intent) {
             if request.destination.is_none() {
@@ -89,7 +86,7 @@ impl Direction<'_> {
                 (upload.id, !upload.duplicate)
             }
             Duplicate::Found(id) => (id, false),
-            Duplicate::Trashed => unreachable!("trashed matches are held before delivery"),
+            Duplicate::Trashed(_) => unreachable!("trashed matches are held before delivery"),
         };
         drop(media);
         self.confirm(request, destination, new, None)
@@ -209,22 +206,31 @@ impl Direction<'_> {
             }
         };
         let matches = self.pair_matches(&request.intent)?;
-        let motion_id = match (matches, &request.motion_upload) {
-            ([Duplicate::Found(still), Duplicate::Found(motion)], receipt) => {
-                if let Some(previous) = &request.destination {
-                    if previous != &still || request.matched_motion.as_ref() != Some(&motion) {
-                        return self.review(request, "review: recipient pair changed");
-                    }
-                } else {
-                    if matches!(receipt, MotionUpload::Created(id) if id != &motion) {
-                        return Err(DeliveryError::Hold(COLLISION));
-                    }
-                    self.journal.record_match(request, &still, Some(&motion))?;
+        if let [Some(still), Some(motion)] = matches.each_ref().map(Duplicate::match_id) {
+            if let Some(previous) = &request.destination {
+                if previous != still || request.matched_motion.as_deref() != Some(motion) {
+                    return self.review(request, "review: recipient pair changed");
                 }
-                return self.confirm(request, still, false, Some(&motion));
+            } else {
+                if matches!(&request.motion_upload, MotionUpload::Created(id) if id != motion) {
+                    return Err(DeliveryError::Hold(COLLISION));
+                }
+                self.journal.record_match(request, still, Some(motion))?;
             }
+            if matches
+                .iter()
+                .any(|entry| matches!(entry, Duplicate::Trashed(_)))
+            {
+                return Err(DeliveryError::Hold("recipient match is trashed"));
+            }
+            return self.confirm(request, still.into(), false, Some(motion));
+        }
+        let motion_id = match (matches, &request.motion_upload) {
             _ if request.destination.is_some() => {
                 return self.review(request, "review: recipient pair missing");
+            }
+            ([Duplicate::Trashed(_), _] | [_, Duplicate::Trashed(_)], MotionUpload::NotStarted) => {
+                return self.review(request, "review: partial trashed Live Photo pair");
             }
             ([Duplicate::Absent, Duplicate::Absent], MotionUpload::NotStarted) => {
                 if let Err(error) = self.recheck_live_source(&request.intent) {
@@ -345,20 +351,18 @@ impl Direction<'_> {
     }
 
     fn clean(&self, request: &mut Request) -> Outcome {
-        if self.journal.has_recoverable_peer(&request.intent)?
-            && checked_album(self.api, self.sender)?
-                .album_thumbnail_asset_id
-                .as_ref()
-                == Some(&request.intent.source.id)
-        {
-            return Err(DeliveryError::Hold(
-                "cover deferred while a peer delivery can recover",
-            ));
-        }
         self.journal.advance(request, State::Cleaning, None)?;
         let validation = recheck_source(self.api, self.sender, &request.intent).and_then(|start| {
             // A re-add during the source reads must not turn this DELETE into cleanup of a new selection.
-            recheck_album(self.api, self.sender, &start)
+            let final_album = recheck_album(self.api, self.sender, &start)?;
+            if final_album.album_thumbnail_asset_id.as_ref() == Some(&request.intent.source.id)
+                && self.journal.has_recoverable_peer(&request.intent)?
+            {
+                return Err(DeliveryError::Hold(
+                    "cover deferred while a peer delivery can recover",
+                ));
+            }
+            Ok(())
         });
         if let Err(error) = validation {
             self.journal.advance(request, State::Confirmed, None)?;
