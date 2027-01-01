@@ -14,7 +14,7 @@ use crate::edits::EditPlan;
 use crate::immich::{Asset, Location};
 
 const APPLICATION_ID: i32 = 0x4950_5359;
-const VERSION: i32 = 4;
+const VERSION: i32 = 5;
 const ADD_MATCH_AND_PRIORITY: &str = "
     ALTER TABLE request ADD COLUMN matched_motion TEXT;
     ALTER TABLE binding ADD COLUMN reverse_first INTEGER NOT NULL DEFAULT 0 CHECK(reverse_first IN (0,1));";
@@ -195,10 +195,13 @@ impl Journal {
                 if version < 3 {
                     tx.execute_batch(ADD_MOTION_UPLOAD).map_err(|_| IO)?;
                 }
-                tx.execute_batch(ADD_MATCH_AND_PRIORITY).map_err(|_| IO)?;
-                // Older pending rows cannot distinguish an interrupted match from a new upload intent.
+                if version < 4 {
+                    tx.execute_batch(ADD_MATCH_AND_PRIORITY).map_err(|_| IO)?;
+                }
+                // A new lookup could authorize replacing a match deleted after the earlier lookup.
                 tx.execute(
-                    "UPDATE request SET state = 'REVIEW' WHERE state = 'PENDING' AND motion_upload IS NULL",
+                    "UPDATE request SET state = 'REVIEW'
+                     WHERE state = 'PENDING' AND destination IS NULL AND motion_upload IS NULL",
                     [],
                 )
                 .map_err(|_| IO)?;

@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 
@@ -87,6 +88,7 @@ enum Mutation {
 enum Stop {
     FirstAlbum,
     BeforeIntent,
+    DuplicateLookup,
     BeforeUpload,
     PickupAlbum,
     UploadInFlight,
@@ -378,6 +380,9 @@ impl World {
                 json!({"assets":{"count":items.len(),"items":items,"nextCursor":null,"nextPage":null}})
             }
             path if source && path.ends_with("/original?edited=false") => {
+                if stop == Some(Stop::BeforeIntent) {
+                    return kill(child);
+                }
                 let i = indexed(&SOURCES).unwrap();
                 req.reply(status, &self.bytes[i]);
                 return false;
@@ -398,7 +403,7 @@ impl World {
             }
             "POST /api/assets/bulk-upload-check" => {
                 assert!(!source);
-                if stop == Some(Stop::BeforeIntent) {
+                if stop == Some(Stop::DuplicateLookup) {
                     return kill(child);
                 }
                 let body = req.json();
@@ -1110,6 +1115,65 @@ fn existing_match(live: bool) -> World {
     world
 }
 
+fn assert_lookup_review(world: &World, db: &rusqlite::Connection) {
+    assert_eq!(world.uploads, [0, 0], "live={}", world.live);
+    assert_eq!(world.cleanup, [0, 0]);
+    assert!(world.selected[0]);
+    let state: String = db
+        .query_row("SELECT state FROM request", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(state, "REVIEW");
+}
+
+#[test]
+fn lookup_write_failure_cannot_recreate_deleted_match() {
+    for live in [false, true] {
+        let mut world = existing_match(live);
+        world.selected[0] = false;
+        ok(world.run(None));
+        world.readd();
+        let db = rusqlite::Connection::open(world.journal_path()).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER blocked_write BEFORE UPDATE ON request
+             WHEN NEW.state = 'PENDING' AND NEW.destination IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END;",
+        )
+        .unwrap();
+        let failed = world.run(None);
+        assert_eq!(failed.status.code(), Some(1), "{}", log(&failed));
+        assert!(log(&failed).contains("journal:"));
+        db.execute_batch("DROP TRIGGER blocked_write").unwrap();
+        world.copies = [None; 2];
+        world.linked = false;
+        ok(world.run(None));
+        assert_lookup_review(&world, &db);
+    }
+}
+
+#[test]
+fn interrupted_lookup_cannot_authorize_upload() {
+    for live in [false, true] {
+        let mut world = existing_match(live);
+        let killed = world.run(Some(Stop::DuplicateLookup));
+        assert!(!killed.status.success());
+        let db = rusqlite::Connection::open(world.journal_path()).unwrap();
+        // The server received the lookup but never replied, so the row had to precede the request.
+        let lookup_state: Option<String> = db
+            .query_row(
+                "SELECT state FROM request WHERE destination IS NULL AND motion_upload IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        world.copies = [None; 2];
+        world.linked = false;
+        ok(world.run(None));
+        assert_lookup_review(&world, &db);
+        assert_eq!(lookup_state.as_deref(), Some("PENDING"));
+    }
+}
+
 fn delete_after_failed_confirmation(mut world: World) {
     world.selected[0] = false;
     ok(world.run(None));
@@ -1163,16 +1227,22 @@ fn match_recovery_pins_both_ids_before_verification_and_preserves_edits() {
 
 #[test]
 fn sqlite_commit_failures_keep_the_correct_recovery_boundary() {
-    for (condition, uploads, present) in [
-        ("NEW.state = 'UPLOADING' AND OLD.state = 'PENDING'", 0, true),
+    for (condition, uploads, present, held_after_restart) in [
+        (
+            "NEW.state = 'UPLOADING' AND OLD.state = 'PENDING'",
+            0,
+            true,
+            true,
+        ),
         (
             "NEW.state = 'UPLOADING' AND NEW.destination IS NOT NULL",
             1,
             true,
+            false,
         ),
-        ("NEW.state = 'CONFIRMED'", 1, true),
-        ("NEW.state = 'CLEANING'", 1, true),
-        ("NEW.state = 'CLEANED'", 1, false),
+        ("NEW.state = 'CONFIRMED'", 1, true, false),
+        ("NEW.state = 'CLEANING'", 1, true, false),
+        ("NEW.state = 'CLEANED'", 1, false, false),
     ] {
         let mut world = World::new();
         world.selected[0] = false;
@@ -1202,8 +1272,12 @@ fn sqlite_commit_failures_keep_the_correct_recovery_boundary() {
             world.copies[0] = None;
         }
         ok(world.run(None));
-        assert_eq!(world.uploads[0], 1, "{condition}");
-        assert!(!world.selected[0], "{condition}");
+        if held_after_restart {
+            assert_lookup_review(&world, &db);
+        } else {
+            assert_eq!(world.uploads[0], 1, "{condition}");
+            assert!(!world.selected[0], "{condition}");
+        }
     }
 }
 
@@ -1415,7 +1489,7 @@ fn version_one_journal_keeps_existing_upload_intent_and_uses_strict_verification
     assert_eq!(
         db.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
             .unwrap(),
-        4
+        5
     );
     assert_eq!(world.uploads, [1, 0]);
     assert_eq!(world.cleanup, [0, 0]);
@@ -1484,6 +1558,32 @@ fn version_three_unbound_pending_match_cannot_authorize_upload() {
     ok(world.run(None));
     assert_eq!(world.uploads, [0, 0]);
     assert!(world.selected[0]);
+}
+
+#[test]
+fn version_four_unbound_pending_match_cannot_authorize_upload() {
+    for live in [false, true] {
+        let mut world = existing_match(live);
+        world.run(Some(Stop::AfterUpload));
+        let db = rusqlite::Connection::open(world.journal_path()).unwrap();
+        db.execute_batch(
+            "UPDATE request SET destination = NULL, matched_motion = NULL;
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        world.copies = [None; 2];
+        world.linked = false;
+        world.run(Some(Stop::FirstAlbum));
+        let migrated_state: String = db
+            .query_row("SELECT state FROM request", [], |row| row.get(0))
+            .unwrap();
+        let version: i32 = db
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        ok(world.run(None));
+        assert_lookup_review(&world, &db);
+        assert_eq!((version, migrated_state.as_str()), (5, "REVIEW"));
+    }
 }
 
 #[test]

@@ -47,23 +47,17 @@ impl Direction<'_> {
             source_location,
             motion: Some(motion),
         };
-        let matches = self.pair_matches(&intended)?;
-        let mut fresh;
+        let fresh = pending.is_none();
+        let mut new_request;
         let request = match pending {
             Some(request) if request.intent == intended => request,
             Some(request) => return self.review(request, "review: Live Photo intent changed"),
             None => {
-                if !matches!(
-                    matches,
-                    [Duplicate::Absent, Duplicate::Absent]
-                        | [Duplicate::Found(_), Duplicate::Found(_)]
-                ) {
-                    return Err(DeliveryError::Hold(COLLISION));
-                }
-                fresh = self.journal.start(intended)?;
-                &mut fresh
+                new_request = self.journal.start(intended)?;
+                &mut new_request
             }
         };
+        let matches = self.pair_matches(&request.intent)?;
         let motion_id = match (matches, &request.motion_upload) {
             ([Duplicate::Found(still), Duplicate::Found(motion)], receipt) => {
                 if let Some(previous) = &request.destination {
@@ -116,7 +110,12 @@ impl Direction<'_> {
                     "cannot verify interrupted motion is unclaimed",
                 ));
             }
-            _ => return Err(DeliveryError::Hold(COLLISION)),
+            _ => {
+                if fresh {
+                    self.journal.advance(request, State::Cleaned, None)?;
+                }
+                return Err(DeliveryError::Hold(COLLISION));
+            }
         };
         drop(motion_media);
         let album = recheck_source(self.api, self.sender, &request.intent)?;

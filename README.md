@@ -107,7 +107,8 @@ Immich has no conditional upload or album removal. A cancellation can race the l
 
 ### After an interruption
 
-- Before verifying an existing match, the job records its asset ID (both IDs for a Live Photo). If the match disappears or changes, the same request cannot upload a replacement. Upgrading an older journal puts ambiguous pending requests without a motion upload record on hold for review.
+- Before checking for duplicates, the job records the request. If the lookup is interrupted, fails, or finds a match the job cannot record, a later run holds the selection for review instead of uploading. The job records the ID of an existing match (both IDs for a Live Photo) before verifying it. If that match disappears or changes, the same request cannot upload a replacement.
+- Upgrading to journal format 5 puts pending requests with neither a recorded match nor a Live Photo motion upload record on hold for review. Older binaries cannot open a format-5 journal. Do not downgrade it: older binaries can treat an interrupted lookup as permission to upload.
 - An unconfirmed upload can be recovered only by verifying a matching recipient copy. If the match is missing, changed or unverifiable, the run leaves the item pending instead of uploading again. A recorded duplicate response lets the run accept an exact timeline match without requiring the recipient’s current edits or capture time to match. Without that response, new-upload verification still applies.
 - Once delivery is confirmed, later runs only check and clean up the Send entry. Deleting the recipient copy during this window does not cause a replacement upload.
 - If a cleanup result was lost, observed absence closes the request. If the entry is still present, it may have been re-added and is held for review. Only an explicit per-entry permission denial can retry cleanup automatically, and the selection must still match the journal.

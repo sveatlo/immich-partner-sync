@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use crate::config::{Account, Config, valid_id};
 use crate::edits::EditPlan;
 use crate::immich::{Album, Asset, Cleanup, Duplicate, Immich, UploadKind};
-use crate::journal::{EditedSource, Intent, Journal, JournalError, Request, State};
+use crate::journal::{EditedSource, Intent, Journal, JournalError, MotionUpload, Request, State};
 use crate::media::Spool;
 
 mod live;
@@ -220,11 +220,6 @@ impl Direction<'_> {
             edited_source,
             motion: None,
         };
-        let duplicate = api.check_duplicate(&recipient.key, id, &intended.checksum)?;
-        if matches!(duplicate, Duplicate::Trashed) {
-            return Err(DeliveryError::Hold("recipient match is trashed"));
-        }
-
         let mut new_request;
         let request = match pending {
             Some(request) if request.intent == intended => request,
@@ -234,10 +229,17 @@ impl Direction<'_> {
                 &mut new_request
             }
         };
+        let duplicate = api.check_duplicate(&recipient.key, id, &request.intent.checksum)?;
+        if matches!(duplicate, Duplicate::Trashed) {
+            if request.destination.is_none() {
+                journal.advance(request, State::Cleaned, None)?;
+            }
+            return Err(DeliveryError::Hold("recipient match is trashed"));
+        }
         match (&duplicate, &request.destination) {
             (Duplicate::Found(id), None) => journal.record_match(request, id, None)?,
             (Duplicate::Found(id), Some(previous)) if id == previous => {}
-            (Duplicate::Absent, None) => journal.advance(request, State::Uploading, None)?,
+            (Duplicate::Absent, None) => {}
             _ => return self.review(request, "review: recipient match missing or changed"),
         }
         if let Err(error) = recheck_source(api, sender, &request.intent) {
@@ -248,6 +250,7 @@ impl Direction<'_> {
         }
         let (destination, new) = match duplicate {
             Duplicate::Absent => {
+                journal.advance(request, State::Uploading, None)?;
                 let upload = api
                     .upload(
                         &recipient.key,
@@ -260,7 +263,7 @@ impl Direction<'_> {
                 (upload.id, !upload.duplicate)
             }
             Duplicate::Found(id) => (id, false),
-            Duplicate::Trashed => unreachable!("trashed matches are held before journaling"),
+            Duplicate::Trashed => unreachable!("trashed matches are held before delivery"),
         };
         drop(media);
         self.confirm(request, destination, new, None)
@@ -271,6 +274,12 @@ impl Direction<'_> {
             return self.close_absent(request);
         };
         match request.state {
+            State::Pending
+                if request.destination.is_none()
+                    && request.motion_upload == MotionUpload::NotStarted =>
+            {
+                return self.review(request, "review: duplicate lookup outcome uncommitted");
+            }
             State::Cleaning => {
                 return self.review(
                     request,
