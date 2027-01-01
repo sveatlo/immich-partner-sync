@@ -46,7 +46,6 @@ struct AlbumId {
 #[serde(rename_all = "camelCase")]
 pub struct Album {
     pub id: String,
-    pub album_name: String,
     pub shared: bool,
     pub has_shared_link: bool,
     pub album_users: Vec<AlbumUser>,

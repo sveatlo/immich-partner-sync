@@ -421,13 +421,8 @@ fn checked_album(api: &Immich, sender: &Account) -> Result<Album, String> {
     let album = api.album(&sender.key, &sender.send_album_id)?;
     let owner_matches = matches!(album.album_users.as_slice(), [owner]
         if owner.role == "owner" && owner.user.id == sender.user_id);
-    if album.id != sender.send_album_id
-        || album.album_name != "Send"
-        || album.shared
-        || album.has_shared_link
-        || !owner_matches
-    {
-        return Err("not a private Send album for this account".into());
+    if album.id != sender.send_album_id || album.shared || album.has_shared_link || !owner_matches {
+        return Err("not the configured private album for this account".into());
     }
     Ok(album)
 }

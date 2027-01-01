@@ -420,32 +420,32 @@ fn rejects_out_of_scope_rows_even_when_the_count_matches() {
 }
 
 #[test]
-fn correct_private_album_with_wrong_name_skips_only_that_route() {
-    let mut replies = vec![
-        identity(KEY_A, A),
-        identity(KEY_B, B),
+fn scans_configured_private_album_regardless_of_name() {
+    let custom_album = || {
         Reply::json(
             format!("GET /api/albums/{ALBUM_A}"),
             KEY_A,
             json!({
-                "id":ALBUM_A, "albumName":"To Share", "assetCount":0,
+                "id":ALBUM_A, "albumName":"To Share", "assetCount":1,
                 "updatedAt":"2026-01-01T00:00:00.000Z", "shared":false,
                 "hasSharedLink":false, "albumUsers":[{"role":"owner","user":{"id":A}}]
             }),
-        ),
+        )
+    };
+    let mut replies = vec![
+        identity(KEY_A, A),
+        identity(KEY_B, B),
+        custom_album(),
+        Reply::search(KEY_A, None, vec![item(ITEM, false)], None),
+        custom_album(),
     ];
     replies.extend(reverse_empty());
     let output = serve(replies, &["--dry-run"]);
     let (stdout, stderr) = text(&output);
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(
-        stderr.trim(),
-        "A->B skipped: not a private Send album for this account"
-    );
-    assert_eq!(
-        stdout.trim(),
-        "B->A dry-run: 0 potential candidates, 0 blocked"
-    );
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.is_empty());
+    assert!(stdout.contains(&format!("A->B {ITEM} potential-candidate")));
+    assert!(stdout.contains("B->A dry-run: 0 potential candidates, 0 blocked"));
 }
 
 #[test]
@@ -487,7 +487,7 @@ fn rejects_album_changes_redirects_and_oversized_streamed_responses() {
         ),
         (
             vec![album(KEY_A, ALBUM_A, B, 1)],
-            "not a private Send album",
+            "not the configured private album",
         ),
         (
             vec![album(KEY_A, ALBUM_A, A, 1).status("404 Not Found")],
