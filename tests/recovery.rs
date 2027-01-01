@@ -1230,18 +1230,35 @@ fn ordinary_delivery_keeps_original_gps_regardless_of_immich_location() {
 }
 
 #[test]
-fn ordinary_delivery_admits_minor_xmp_warning_but_holds_malformed_xmp() {
-    for (xml, expected, validation) in [
+fn minor_xmp_warning_does_not_override_edit_or_pairing_checks() {
+    let bare_xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/></x:xmpmeta>"#;
+    let pairing = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:GCamera="http://ns.google.com/photos/1.0/camera/" GCamera:MicroVideoVersion="1"/></rdf:RDF></x:xmpmeta>"#;
+    for (xml, edited, validation, outcome) in [
+        (bare_xmp, false, "0 1 1", "delivered and cleared"),
         (
-            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/></x:xmpmeta>"#,
-            1,
-            "0 1 1",
+            "<x:xmpmeta>",
+            false,
+            "0 3 2",
+            "pending: invalid or unverified original metadata",
         ),
-        ("<x:xmpmeta>", 0, "0 3 2"),
+        (
+            bare_xmp,
+            true,
+            "0 1 1",
+            "pending: invalid or unverified original metadata",
+        ),
+        (
+            pairing,
+            false,
+            "0 1 1",
+            "pending: embedded motion, pairing or auxiliary media",
+        ),
     ] {
         let mut world = World::edited();
-        world.edits = false;
-        world.edit_plan = None;
+        if !edited {
+            world.edits = false;
+            world.edit_plan = None;
+        }
         let mut xmp = b"http://ns.adobe.com/xap/1.0/\0".to_vec();
         xmp.extend_from_slice(xml.as_bytes());
         let mut segment = vec![0xff, 0xe1];
@@ -1261,11 +1278,7 @@ fn ordinary_delivery_admits_minor_xmp_warning_but_holds_malformed_xmp() {
         assert_eq!(tags[0]["Validate"], validation);
 
         let run = world.run(None);
-        let outcome = if expected == 1 {
-            "delivered and cleared"
-        } else {
-            "pending: invalid or unverified original metadata"
-        };
+        let expected = usize::from(outcome == "delivered and cleared");
         assert!(log(&run).contains(outcome), "{}", log(&run));
         assert_eq!((world.uploads[0], world.cleanup[0]), (expected, expected));
         ok(run);

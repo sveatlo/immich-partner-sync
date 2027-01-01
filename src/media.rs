@@ -391,9 +391,13 @@ fn verified_metadata(tags: &Map<String, Value>, allow_minor_warnings: bool) -> b
         "Error" => false,
         "Warning" => {
             warnings > 0
-                && value.as_str().is_some_and(|warning| {
-                    warning.starts_with("[minor] ") || warning.starts_with("[Minor] ")
-                })
+                && value
+                    .as_str()
+                    .and_then(|warning| warning.strip_prefix("[minor] "))
+                    .is_some_and(|warning| {
+                        warning.starts_with("Odd offset for ")
+                            || warning == "XMP is missing xpacket wrapper"
+                    })
         }
         _ => true,
     })

@@ -74,7 +74,7 @@ Use the **same journal file** for every apply run on these accounts and albums. 
 
 On Linux, install ExifTool (tested with 13.68) and FFmpeg on the executable path. In addition to the dry-run scopes, each key needs `asset.download`, `asset.edit.get`, `asset.upload`, `asset.view` and `albumAsset.delete`. Never grant `asset.delete`.
 
-`--apply` copies unedited JPEG, PNG, MP4 and MOV files byte-for-byte when they pass media checks. This includes all embedded location tags, even if the sender changed or removed the location in Immich. Minor ExifTool warnings alone do not block these originals. Errors, non-minor warnings, embedded pairing indicators and unknown containers still leave the item in Send. HEIC is not supported. For stacks, the job sends only the explicitly selected IDs, including non-primary members.
+`--apply` copies unedited JPEG, PNG, MP4 and MOV files byte-for-byte when they pass media checks. This includes all embedded location tags, even if the sender changed or removed the location in Immich. Minor ExifTool warnings about odd EXIF offsets or a missing XMP packet wrapper do not block these originals. Other diagnostics, embedded pairing indicators and unknown containers still leave the item in Send. HEIC is not supported. For stacks, the job sends only the explicitly selected IDs, including non-primary members.
 
 The spool uses private directories under `$TMPDIR` (or the system temp directory). Each image file is capped at 64 MiB and each video at 512 MiB. Rendering an edited JPEG uses separate source and output files. Normal exits remove the spool; a hard kill can leave it on disk.
 
