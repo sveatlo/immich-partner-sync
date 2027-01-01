@@ -47,7 +47,7 @@ Save this example as `config.json`. Both commands above default to `--dry-run`. 
 }
 ```
 
-Replace the example IDs with the user and album IDs for each account. Routing uses those IDs, not an album lookup by name. Both keys need only `user.read`, `album.read` and `asset.read`. Mount each key in its own file, with an optional final newline. Use an HTTPS origin without `/api`; plain HTTP is accepted only for literal loopback addresses.
+Replace the example IDs with the user and album IDs for each account. Routing uses those IDs, not an album lookup by name. Both keys need only `user.read`, `album.read` and `asset.read`. Mount each key in its own file, with an optional final newline. Use an HTTPS origin without `/api`. By default, HTTP works only on loopback IP addresses. For a trusted Kubernetes network, you can [opt in to HTTP for a Service](deploy/kubernetes/README.md#optional-in-cluster-http) with `allow_in_cluster_http`. HTTP exposes API keys and media to anyone who can observe the connection.
 
 The dry-run scans only non-trashed timeline and archived members, matching [Immich's album count](https://github.com/immich-app/immich/blob/v4.0.1/server/src/repositories/album.repository.ts#L138-L157). Hidden, locked and trashed items are left untouched and do not appear in the report. If the search returns one of those items anyway, the route is skipped.
 
