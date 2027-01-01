@@ -717,6 +717,61 @@ fn ok(output: Output) {
 }
 
 #[test]
+fn damaged_standalone_jpeg_is_held_even_if_recipient_matches() {
+    let fixture = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x96",
+            "-frames:v",
+            "1",
+            "-threads",
+            "1",
+            "-c:v",
+            "mjpeg",
+            "-f",
+            "image2pipe",
+            "pipe:1",
+        ])
+        .output()
+        .unwrap();
+    assert!(fixture.status.success(), "{}", log(&fixture));
+    let mut jpeg = fixture.stdout;
+    let scan_header = jpeg
+        .windows(2)
+        .position(|bytes| bytes == [0xff, 0xda])
+        .unwrap()
+        + 2;
+    let header_len = u16::from_be_bytes(jpeg[scan_header..scan_header + 2].try_into().unwrap());
+    let scan_cutoff = scan_header + usize::from(header_len) + 100;
+    assert!(scan_cutoff < jpeg.len() - 2);
+    let end_marker: [u8; 2] = jpeg[jpeg.len() - 2..].try_into().unwrap();
+    assert_eq!(end_marker, [0xff, 0xd9]);
+    jpeg.truncate(scan_cutoff);
+    jpeg.extend(end_marker);
+
+    for copy in [None, Some("timeline")] {
+        let mut world = World::new();
+        world.bytes[0] = jpeg.clone();
+        world.hashes[0] = STANDARD.encode(Sha1::digest(&jpeg));
+        world.copies[0] = copy;
+        let output = world.run(None);
+        assert_eq!(world.uploads, [0, 0], "{copy:?}: {}", log(&output));
+        assert_eq!(world.cleanup, [0, 0], "{copy:?}: {}", log(&output));
+        assert!(world.selected[0], "{copy:?}: {}", log(&output));
+        assert!(
+            log(&output).contains("pending: FFmpeg"),
+            "{copy:?}: {}",
+            log(&output)
+        );
+    }
+}
+
+#[test]
 fn damaged_standalone_video_never_reaches_upload() {
     let mut world = World::video();
     let video = &mut world.bytes[1];

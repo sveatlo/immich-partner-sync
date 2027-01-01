@@ -79,7 +79,7 @@ Before removing a Send entry, delivery verifies the copy's owner, checksum and a
 
 An exact byte match already on the recipient's timeline counts as delivered. For edited items that means a match for the rendered JPEG, not the sender's original. The job leaves the recipient's edits and date alone.
 
-For videos, FFmpeg must decode two frames from the original before upload and from Immich's recipient playback before cleanup, even for an existing match. The probe limits pixel count, memory allocations and run time. If playback is not ready, the request stays in Send until a later run can verify it.
+Before checking for an existing match or uploading, FFmpeg must decode one frame from an unedited standalone JPEG or PNG and two frames from a standalone video. For videos, FFmpeg must also decode two frames from Immich's recipient playback before cleanup, even for an existing match. The probe limits pixel count, memory allocations and run time. If playback is not ready, the request stays in Send until a later run can verify it.
 
 ### Live Photos
 

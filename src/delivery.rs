@@ -189,9 +189,6 @@ impl Direction<'_> {
         }
         let source_location = source.location();
         let original = spool.classify(&source).map_err(DeliveryError::Hold)?;
-        if selected.kind == "VIDEO" {
-            original.verify_frames().map_err(DeliveryError::Hold)?;
-        }
         let media = if let Some(edited) = &edited_source {
             let rendered = original
                 .render(
@@ -208,6 +205,7 @@ impl Direction<'_> {
             }
             rendered
         } else {
+            original.verify_frames().map_err(DeliveryError::Hold)?;
             original
         };
         let intended = Intent {
