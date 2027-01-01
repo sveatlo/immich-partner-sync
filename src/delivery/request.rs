@@ -62,7 +62,7 @@ impl Direction<'_> {
             }
             return Err(error);
         }
-        let (destination, new) = match duplicate {
+        match duplicate {
             Duplicate::Absent => {
                 let reserve = if selected.kind == "VIDEO" {
                     VIDEO_RESERVE
@@ -82,14 +82,13 @@ impl Direction<'_> {
                         UploadKind::Timeline,
                     )
                     .map_err(|reason| format!("upload outcome unconfirmed: {reason}"))?;
-                journal.record_destination(request, upload.id.clone(), upload.duplicate)?;
-                (upload.id, !upload.duplicate)
+                journal.record_destination(request, upload.id, upload.duplicate)?;
             }
-            Duplicate::Found(id) => (id, false),
+            Duplicate::Found(_) => {}
             Duplicate::Trashed(_) => unreachable!("trashed matches are held before delivery"),
         };
         drop(media);
-        self.confirm(request, destination, new, None)
+        self.confirm(request)
     }
 
     pub(super) fn recover_request(
@@ -171,9 +170,9 @@ impl Direction<'_> {
                 }
                 if request.destination.is_none() {
                     self.journal
-                        .record_destination(request, destination.clone(), false)?;
+                        .record_destination(request, destination, false)?;
                 }
-                self.confirm(request, destination, !request.upload_duplicate, None)
+                self.confirm(request)
             }
             _ => unreachable!("terminal or uncertain cleanup state handled above"),
         }
@@ -223,7 +222,7 @@ impl Direction<'_> {
             {
                 return Err(DeliveryError::Hold("recipient match is trashed"));
             }
-            return self.confirm(request, still.into(), false, Some(motion));
+            return self.confirm(request);
         }
         let motion_id = match (matches, &request.motion_upload) {
             _ if request.destination.is_some() => {
@@ -299,8 +298,8 @@ impl Direction<'_> {
             )
             .map_err(|reason| format!("Live Photo still upload outcome unconfirmed: {reason}"))?;
         self.journal
-            .record_destination(request, upload.id.clone(), upload.duplicate)?;
-        self.confirm(request, upload.id, !upload.duplicate, Some(&motion_id))
+            .record_destination(request, upload.id, upload.duplicate)?;
+        self.confirm(request)
     }
 
     fn recover_live_still(&self, request: &mut Request) -> Outcome {
@@ -315,19 +314,33 @@ impl Direction<'_> {
             return self.review(request, "review: Live Photo upload destination changed");
         }
         if request.destination.is_none() {
-            self.journal
-                .record_destination(request, still.clone(), false)?;
+            self.journal.record_destination(request, still, false)?;
         }
-        self.confirm(request, still, !request.upload_duplicate, Some(&motion))
+        self.confirm(request)
     }
 
-    fn confirm(
-        &self,
-        request: &mut Request,
-        destination: String,
-        new: bool,
-        motion: Option<&str>,
-    ) -> Outcome {
+    fn confirm(&self, request: &mut Request) -> Outcome {
+        let destination = request
+            .destination
+            .as_deref()
+            .ok_or(JournalError("missing recipient destination"))?;
+        let (new, motion) = match request.state {
+            State::Pending => (false, request.matched_motion.as_deref()),
+            State::Uploading => {
+                let motion = match &request.motion_upload {
+                    MotionUpload::Created(id) => Some(id.as_str()),
+                    MotionUpload::NotStarted => None,
+                    MotionUpload::Unconfirmed => {
+                        return Err(JournalError("unconfirmed motion").into());
+                    }
+                };
+                (!request.upload_duplicate, motion)
+            }
+            _ => return Err(JournalError("unexpected confirmation state").into()),
+        };
+        if request.intent.motion.is_some() != motion.is_some() {
+            return Err(JournalError("recipient motion does not match intent").into());
+        }
         if let Some(id) = motion {
             self.verify_live_motion(&request.intent, id)?;
         }
@@ -335,15 +348,14 @@ impl Direction<'_> {
             self.api,
             self.recipient,
             &request.intent,
-            &destination,
+            destination,
             new,
             motion,
         )?;
         if request.intent.source.kind == "VIDEO" {
-            self.verify_playback(&destination)?;
+            self.verify_playback(destination)?;
         }
-        self.journal
-            .advance(request, State::Confirmed, Some(destination))?;
+        self.journal.advance(request, State::Confirmed, None)?;
         let Some(_) = self.present_album(&request.intent.source.id)? else {
             return self.close_absent(request);
         };
