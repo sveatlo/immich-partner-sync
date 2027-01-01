@@ -298,6 +298,24 @@ impl Journal {
         Ok(active)
     }
 
+    pub fn has_recoverable_peer(&self, intent: &Intent) -> Result<bool, JournalError> {
+        Ok(self
+            .active(&intent.source.owner_id)?
+            .into_iter()
+            .any(|(id, peer)| {
+                id != intent.source.id
+                    && peer.intent.album_updated_at == intent.album_updated_at
+                    && match peer.state {
+                        State::Uploading | State::Confirmed => true,
+                        State::Pending => {
+                            peer.destination.is_some()
+                                || matches!(peer.motion_upload, MotionUpload::Created(_))
+                        }
+                        State::Cleaning | State::Cleaned | State::Review => false,
+                    }
+            }))
+    }
+
     pub fn start(&self, intent: Intent) -> Result<Request, JournalError> {
         let json = serde_json::to_string(&intent).map_err(|_| JournalError(IO))?;
         let changed = self.db.execute(

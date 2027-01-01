@@ -114,7 +114,9 @@ Immich has no conditional upload or album removal. A cancellation can race the l
 - If a cleanup result was lost, observed absence closes the request. If the entry is still present, it may have been re-added and is held for review. Only an explicit per-entry permission denial can retry cleanup automatically, and the selection must still match the journal.
 - After cleanup completes, adding the item to Send again starts a new request. For an item held for review, inspect both accounts, then remove the Send entry and let an apply run observe its absence before re-adding it, if you intend to send it again.
 
-Apply recovers journaled requests before starting new ones. Among new requests it processes the current cover first because clearing it can change Immich’s album revision. If the cover refresh fails, remaining new requests in that direction wait for the next run.
+Apply recovers journaled requests before starting new ones. It tries non-cover recoveries first because clearing the cover can change Immich’s album revision. A delivered cover stays in Send while another request from that revision can still recover. If that request stays on hold, the cover stays in Send until the hold resolves or the selection is canceled.
+
+Among new requests, apply processes the current cover first. If the cover refresh fails, remaining new requests in that direction wait for the next run.
 
 See [contract tests](tests/integration/README.md) for the disposable test environment.
 

@@ -372,6 +372,16 @@ impl Direction<'_> {
     }
 
     fn clean(&self, request: &mut Request) -> Outcome {
+        if self.journal.has_recoverable_peer(&request.intent)?
+            && checked_album(self.api, self.sender)?
+                .album_thumbnail_asset_id
+                .as_ref()
+                == Some(&request.intent.source.id)
+        {
+            return Err(DeliveryError::Hold(
+                "cover deferred while a peer delivery can recover",
+            ));
+        }
         self.journal.advance(request, State::Cleaning, None)?;
         let validation = recheck_source(self.api, self.sender, &request.intent).and_then(|start| {
             // A re-add during the source reads must not turn this DELETE into cleanup of a new selection.

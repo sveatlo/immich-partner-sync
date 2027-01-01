@@ -47,7 +47,7 @@ struct World {
     uploaded_gps: bool,
     pickup_album_reads: usize,
     copies: [Option<&'static str>; 2],
-    bad_capture: bool,
+    bad_capture: [bool; 2],
     duplicate_upload: bool,
     replacement_match: bool,
     first_album: Option<&'static str>,
@@ -135,7 +135,7 @@ impl World {
             uploaded_gps: false,
             pickup_album_reads: 0,
             copies: [None; 2],
-            bad_capture: false,
+            bad_capture: [false; 2],
             duplicate_upload: false,
             replacement_match: false,
             first_album: None,
@@ -290,7 +290,7 @@ impl World {
     }
 
     fn asset(&self, i: usize, source: bool) -> Value {
-        let date = if !source && self.bad_capture {
+        let date = if !source && self.bad_capture[i] {
             "2010-03-04T05:06:07.000Z"
         } else {
             CAPTURE
@@ -1085,11 +1085,11 @@ fn uncertain_upload_recovery_requires_original_capture_checks() {
     for stop in [Stop::LostUpload, Stop::AfterUpload] {
         let mut world = World::new();
         world.run(Some(stop));
-        world.bad_capture = true;
+        world.bad_capture = [true; 2];
         assert!(!world.run(None).status.success());
         assert!(world.selected[0]);
         world.copies[0] = None;
-        world.bad_capture = false;
+        world.bad_capture = [false; 2];
         assert!(log(&world.run(None)).contains("review"));
         assert_eq!((world.uploads[0], world.cleanup[0]), (1, 0));
     }
@@ -1111,7 +1111,7 @@ fn existing_match(live: bool) -> World {
     world.copies = [Some("timeline"), live.then_some("hidden")];
     world.linked = live;
     world.recipient_still_edited = true;
-    world.bad_capture = true;
+    world.bad_capture = [true; 2];
     world
 }
 
@@ -1384,6 +1384,55 @@ fn canceled_selection_and_one_denied_cleanup_do_not_block_the_batch() {
     assert_eq!(world.uploads, [1, 1]);
 }
 
+fn cover_and_video_await_verification() -> World {
+    let mut world = World::video();
+    world.selected = [true, true];
+    world.cover = Some(0);
+    world.bad_capture = [true, false];
+    world.bad_playback = true;
+    let output = world.run(None);
+    assert!(!output.status.success());
+    assert!(log(&output).contains("capture time"));
+    assert_eq!(world.uploads, [1, 1]);
+    assert_eq!(world.cleanup, [0, 0]);
+    world
+}
+
+#[test]
+fn cover_waits_for_video_playback_recovery() {
+    let mut world = cover_and_video_await_verification();
+    world.bad_capture = [false; 2];
+    let output = world.run(None);
+    assert_eq!(world.uploads, [1, 1]);
+    assert_eq!(world.cleanup, [0, 0]);
+    assert_eq!(world.selected, [true, true]);
+    assert!(log(&output).contains(&format!("{} pending: cover deferred", SOURCES[0])));
+    ok(output);
+
+    world.bad_playback = false;
+    ok(world.run(None));
+    assert_eq!(world.uploads, [1, 1]);
+    assert_eq!(world.cleanup, [1, 1]);
+    assert_eq!(world.selected, [false, false]);
+}
+
+#[test]
+fn cover_does_not_wait_for_review_or_another_revision() {
+    for update in [
+        "UPDATE request SET state = 'REVIEW' WHERE asset = ?1",
+        "UPDATE request SET intent = json_set(intent, '$.album_updated_at', '2026-01-01T00:00:00.000Z') WHERE asset = ?1",
+    ] {
+        let mut world = cover_and_video_await_verification();
+        let db = rusqlite::Connection::open(world.journal_path()).unwrap();
+        assert_eq!(db.execute(update, [SOURCES[1]]).unwrap(), 1);
+        world.bad_capture = [false; 2];
+        ok(world.run(None));
+        assert_eq!(world.uploads, [1, 1]);
+        assert_eq!(world.cleanup, [1, 0]);
+        assert_eq!(world.selected, [false, true]);
+    }
+}
+
 #[test]
 fn cover_refresh_failure_defers_remaining_requests_until_next_run() {
     let mut world = World::new();
@@ -1443,7 +1492,7 @@ fn explicit_upload_duplicate_keeps_recipient_edits_and_date_after_restart() {
     for stop in [None, Some(Stop::AfterUpload)] {
         let mut world = World::new();
         world.duplicate_upload = true;
-        world.bad_capture = true;
+        world.bad_capture = [true; 2];
         let output = world.run(stop);
         if stop.is_some() {
             assert!(!output.status.success());
