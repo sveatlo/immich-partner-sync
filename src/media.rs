@@ -109,16 +109,9 @@ impl Spool {
             }
             _ => return Err("unsupported original format"),
         };
-        let mut tags = inspect(&self.dir, !source.asset.is_edited)?;
-        if tags
-            .keys()
-            .any(|key| matches!(tag(key), "Warning" | "Error"))
-            || tags.get("ExifTool:Validate").and_then(Value::as_str) != Some("0 0 0")
-        {
+        let tags = inspect(&self.dir)?;
+        if !verified_metadata(&tags, !source.asset.is_edited) {
             return Err("invalid or unverified original metadata");
-        }
-        if !source.asset.is_edited {
-            check_original_location(&mut tags, source.location())?;
         }
         if tags.keys().any(|key| {
             !matches!(
@@ -378,61 +371,39 @@ fn check_video_boxes(file: &mut (impl Read + Seek), total: u64) -> Result<(), &'
     Err("too many video boxes to verify")
 }
 
-fn check_original_location(
-    tags: &mut Map<String, Value>,
-    current: Option<Location>,
-) -> Result<(), &'static str> {
-    const UNVERIFIED: &str = "original location unverified";
-    let is_location = |key: &str| {
-        let name = tag(key);
-        name.starts_with("GPS")
-            || name.starts_with("Location")
-            || name.starts_with("Geotag")
-            || matches!(name, "Coordinates" | "Latitude" | "Longitude")
-            || key.starts_with("GPS:")
+fn verified_metadata(tags: &Map<String, Value>, allow_minor_warnings: bool) -> bool {
+    let Some(validation) = tags.get("ExifTool:Validate").and_then(Value::as_str) else {
+        return false;
     };
-    if !tags.keys().any(|key| is_location(key)) {
-        return Ok(());
-    }
-    let mut gps = Map::new();
-    for (key, value) in tags.iter().filter(|(key, _)| is_location(key)) {
-        let name = tag(key);
-        if !key.starts_with("GPS:")
-            || !matches!(
-                name,
-                "GPSLatitude"
-                    | "GPSLatitudeRef"
-                    | "GPSLongitude"
-                    | "GPSLongitudeRef"
-                    | "GPSVersionID"
-            )
-            || gps.insert(name.into(), value.clone()).is_some()
-        {
-            return Err(UNVERIFIED);
-        }
-    }
-    let signed = |value, reference, positive, negative| {
-        let magnitude = gps.get(value)?.as_f64()?;
-        if magnitude < 0.0 {
-            return None;
-        }
-        match gps.get(reference)?.as_str()? {
-            direction if direction == positive => Some(magnitude),
-            direction if direction == negative => Some(-magnitude),
-            _ => None,
-        }
+    let mut counts = validation.split_ascii_whitespace();
+    let (Some("0"), Some(warnings), Some(minor), None) =
+        (counts.next(), counts.next(), counts.next(), counts.next())
+    else {
+        return false;
     };
-    let embedded = signed("GPSLatitude", "GPSLatitudeRef", "N", "S")
-        .zip(signed("GPSLongitude", "GPSLongitudeRef", "E", "W"))
-        .and_then(|(lat, lon)| Location::new(lat, lon));
-    if embedded.is_none() || embedded != current {
-        return Err(UNVERIFIED);
+    let Ok(warnings) = warnings.parse::<u64>() else {
+        return false;
+    };
+    if minor.parse::<u64>() != Ok(warnings) || (!allow_minor_warnings && warnings > 0) {
+        return false;
     }
-    tags.retain(|key, _| !is_location(key));
-    Ok(())
+    tags.iter().all(|(key, value)| match tag(key) {
+        "Error" => false,
+        "Warning" => {
+            warnings > 0
+                && value
+                    .as_str()
+                    .and_then(|warning| warning.strip_prefix("[minor] "))
+                    .is_some_and(|warning| {
+                        warning.starts_with("Odd offset for ")
+                            || warning == "XMP is missing xpacket wrapper"
+                    })
+        }
+        _ => true,
+    })
 }
 
-fn inspect(dir: &TempDir, check_location: bool) -> Result<Map<String, Value>, &'static str> {
+fn inspect(dir: &TempDir) -> Result<Map<String, Value>, &'static str> {
     let mut command = media_command("exiftool", dir);
     command
         .args([
@@ -464,19 +435,6 @@ fn inspect(dir: &TempDir, check_location: bool) -> Result<Map<String, Value>, &'
             "-mpf:all",
             "-trailer",
         ])
-        .args(if check_location {
-            &[
-                "-GPS*",
-                "--Composite:GPS*",
-                "-Location*",
-                "-Geotag*",
-                "-Coordinates",
-                "-Latitude",
-                "-Longitude",
-            ][..]
-        } else {
-            &[]
-        })
         .arg(SPOOL_FILE);
     let bytes = probe(&mut command).ok_or("ExifTool could not verify original")?;
     let [tags] = serde_json::from_slice::<[Map<String, Value>; 1]>(&bytes)

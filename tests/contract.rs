@@ -751,14 +751,26 @@ fn scheduled_apply_delivers_only_explicit_edited_member_with_safe_metadata() {
     );
     assert_eq!(rows(&added)[0]["success"], true);
     let run = apply();
-    assert!(
-        run.contains("pending: original location unverified"),
-        "{run}"
+    assert!(run.contains("delivered and cleared"), "{run}");
+    let timeline = b.session.timeline();
+    assert_eq!(timeline.len(), 3);
+    let (unchanged, motion) = timeline
+        .iter()
+        .find(|(id, _)| id != copy && id != second)
+        .unwrap();
+    assert!(motion.is_none());
+    assert_eq!(
+        b.session
+            .bytes(&format!("assets/{unchanged}/original"), &[]),
+        original.bytes
     );
-    assert_eq!(b.session.timeline().len(), 2);
+    let dto = b.session.get(&format!("assets/{unchanged}"));
+    assert_eq!(dto["fileCreatedAt"], "2024-01-31T23:10:00.000Z");
+    assert_eq!(dto["exifInfo"]["latitude"], -33.125);
+    assert_eq!(dto["exifInfo"]["longitude"], -70.25);
     assert_eq!(
         album_members(&a.session, &send_a),
-        BTreeSet::from([unsupported, member.clone()])
+        BTreeSet::from([unsupported])
     );
     assert_eq!(
         album_members(&a.session, &unrelated),
