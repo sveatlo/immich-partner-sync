@@ -96,6 +96,7 @@ enum Stop {
     UploadInFlight,
     LostUpload,
     BeforeLiveStill,
+    LinkedStillRecipientMotion,
     LostStillWithoutCopy,
     AfterUpload,
     BeforeVerify,
@@ -575,6 +576,9 @@ impl World {
                 self.destination_reads += 1;
                 self.mutate_at(Stop::BeforeCleanup);
                 let i = indexed(&COPIES).unwrap();
+                if self.live && i == 1 && self.copies[0].is_none() {
+                    self.mutate_at(Stop::LinkedStillRecipientMotion);
+                }
                 if self.copies[i].is_some() {
                     self.asset(i, false)
                 } else {
@@ -1075,6 +1079,20 @@ fn live_photo_duplicate_motion_response_is_not_creation_evidence() {
     ok(world.run(None));
     assert_eq!(world.uploads, [0, 1]);
     assert!(world.selected[0]);
+}
+
+#[test]
+fn live_photo_readd_during_recipient_motion_read_prevents_still_upload() {
+    let mut world = World::live();
+    world.mutate = Some((Stop::LinkedStillRecipientMotion, Mutation::Readd));
+    let output = world.run(None);
+    assert!(world.mutate.is_none());
+    assert_eq!(world.revision, 2);
+    assert!(log(&output).contains("pending: unstable selection"));
+    assert_eq!(world.uploads, [0, 1]);
+    assert_eq!(world.cleanup, [0, 0]);
+    assert!(world.selected[0]);
+    ok(output);
 }
 
 #[test]

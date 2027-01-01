@@ -348,6 +348,21 @@ fn require_edit_version(api: &Immich) -> Result<(), DeliveryError> {
     Ok(())
 }
 
+impl Direction<'_> {
+    fn recheck_source_and_album(
+        &self,
+        intent: &Intent,
+        recipient_motion: Option<&str>,
+    ) -> Result<Album, DeliveryError> {
+        let start = recheck_source(self.api, self.sender, intent)?;
+        if let Some(id) = recipient_motion {
+            self.check_recipient_motion(intent, id)?;
+        }
+        // A re-add during these reads must not authorize upload or cleanup of a new selection.
+        recheck_album(self.api, self.sender, &start)
+    }
+}
+
 fn recheck_source(api: &Immich, sender: &Account, intent: &Intent) -> Result<Album, DeliveryError> {
     if intent.edited_source.is_some() {
         require_edit_version(api)?;
