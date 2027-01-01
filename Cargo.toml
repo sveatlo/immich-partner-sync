@@ -1,6 +1,6 @@
 [package]
 name = "immich-partner-sync"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 description = "Deliver selected Immich photos and videos between two private libraries"

@@ -24,7 +24,7 @@ docker run --rm --read-only --cap-drop ALL \
   --tmpfs /scratch:uid=65532,gid=65532,mode=0700,noexec \
   -v "$PWD/config.json:/etc/immich-partner-sync/config.json:ro" \
   -v "$PWD/secrets:/run/secrets/immich-partner-sync:ro" \
-  ghcr.io/sveatlo/immich-partner-sync:0.1.0
+  ghcr.io/sveatlo/immich-partner-sync:0.1.1
 ```
 
 ## Configuration
