@@ -30,8 +30,8 @@ impl Direction<'_> {
             ));
         }
         let (motion_details, motion) = read_motion(self.api, self.sender, &still.asset)?;
-        let still_media = self.prepare_live(&still)?;
-        let motion_media = self.prepare_live(&motion_details)?;
+        let motion_media = self.prepare_live(&motion_details, None)?;
+        let still_media = self.prepare_live(&still, Some(&motion_media))?;
         let source_location = still.location();
         let intended = Intent {
             source: still.asset,
@@ -50,13 +50,19 @@ impl Direction<'_> {
         })
     }
 
-    fn prepare_live(&self, source: &AssetDetails) -> Result<PreparedMedia, DeliveryError> {
+    fn prepare_live(
+        &self,
+        source: &AssetDetails,
+        linked_motion: Option<&PreparedMedia>,
+    ) -> Result<PreparedMedia, DeliveryError> {
         let download = self.api.original(&self.sender.key, &source.asset.id)?;
         let spool = Spool::download(download, &source.asset.kind)?;
         if spool.checksum != source.checksum {
             return Err(DeliveryError::Hold("Live Photo source checksum mismatch"));
         }
-        let media = spool.classify(source).map_err(DeliveryError::Hold)?;
+        let media = spool
+            .classify(source, linked_motion)
+            .map_err(DeliveryError::Hold)?;
         media.verify_frames().map_err(DeliveryError::Hold)?;
         Ok(media)
     }

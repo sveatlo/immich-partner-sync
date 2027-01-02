@@ -247,7 +247,7 @@ impl Direction<'_> {
         if spool.checksum != source.checksum {
             return Err(DeliveryError::Hold("source checksum mismatch"));
         }
-        spool.classify(source).map_err(DeliveryError::Hold)
+        spool.classify(source, None).map_err(DeliveryError::Hold)
     }
 
     fn verify_playback(&self, id: &str) -> Result<(), DeliveryError> {
@@ -318,9 +318,15 @@ fn verify_delivery(
         if !new && !copy.has_exif_row() {
             return Err(DeliveryError::Hold("recipient match has no EXIF row"));
         }
+        // Re-importing the same original can restore EXIF subseconds missing from the sender's row.
+        let restored_precision = intent.source.kind == "IMAGE"
+            && intent.edited_source.is_none()
+            && intent.motion.is_none()
+            && intent.capture.timestamp_subsec_nanos() == 0
+            && copy.file_created_at.timestamp() == intent.capture.timestamp();
         if !new
-            || (copy.extracted_at() == Some(intent.capture)
-                && copy.file_created_at == intent.capture
+            || (copy.extracted_at() == Some(copy.file_created_at)
+                && (copy.file_created_at == intent.capture || restored_precision)
                 && copy.local_day() == intent.local_capture.date_naive())
         {
             if api.on_timeline(&recipient.key, asset)? {
