@@ -14,6 +14,8 @@ use tempfile::{Builder, TempDir};
 use crate::immich::{AssetDetails, Location};
 use crate::{edited, edits::EditPlan};
 
+mod hdr;
+
 const MAX_IMAGE: u64 = 64 * 1024 * 1024;
 const MAX_VIDEO: u64 = 512 * 1024 * 1024;
 const MAX_PROBE_OUTPUT: u64 = 64 * 1024;
@@ -88,17 +90,18 @@ impl Spool {
         })
     }
 
-    pub fn classify(self, source: &AssetDetails) -> Result<PreparedMedia, &'static str> {
+    pub fn classify(
+        self,
+        source: &AssetDetails,
+        linked_motion: Option<&PreparedMedia>,
+    ) -> Result<PreparedMedia, &'static str> {
         let kind = source.asset.kind.as_str();
         let mut file = BufReader::new(self.open().map_err(|_| "could not reopen media spool")?);
         let mut magic = [0; 8];
         file.read_exact(&mut magic)
             .map_err(|_| "invalid original container")?;
         let supported_image = match (kind, magic) {
-            ("IMAGE", [0xff, 0xd8, 0xff, ..]) => {
-                check_suffix(&mut file, b"\xff\xd9")?;
-                Some(Format::Jpeg)
-            }
+            ("IMAGE", [0xff, 0xd8, 0xff, ..]) => Some(Format::Jpeg),
             ("IMAGE", bytes) if &bytes == b"\x89PNG\r\n\x1a\n" => {
                 check_suffix(&mut file, b"\0\0\0\0IEND\xaeB`\x82")?;
                 Some(Format::Png)
@@ -109,27 +112,29 @@ impl Spool {
             }
             _ => return Err("unsupported original format"),
         };
-        let tags = inspect(&self.dir)?;
-        if !verified_metadata(&tags, !source.asset.is_edited) {
+        let tags = inspect(&self.dir, true)?;
+        let hdr = supported_image == Some(Format::Jpeg)
+            && !source.asset.is_edited
+            && tags.contains_key("XMP-GContainer:DirectoryItemSemantic");
+        let diagnostics = if hdr {
+            Diagnostics::Camera
+        } else if source.asset.is_edited {
+            Diagnostics::Strict
+        } else {
+            Diagnostics::Original
+        };
+        if !verified_metadata(&tags, diagnostics) {
             return Err("invalid or unverified original metadata");
         }
-        if tags.keys().any(|key| {
-            !matches!(
-                tag(key),
-                "SourceFile"
-                    | "Validate"
-                    | "Error"
-                    | "Warning"
-                    | "FileType"
-                    | "ImageWidth"
-                    | "ImageHeight"
-                    | "HandlerType"
-            )
-        }) || tags
-            .iter()
-            .any(|(key, value)| tag(key) == "HandlerType" && value.as_str() == Some("meta"))
-        {
-            return Err("embedded motion, pairing or auxiliary media");
+        if hdr {
+            hdr::verify(&self, &tags, linked_motion)?;
+        } else {
+            if supported_image == Some(Format::Jpeg) {
+                check_suffix(&mut file, b"\xff\xd9")?;
+            }
+            if tags.keys().any(|key| !basic_tag(key)) {
+                return Err("embedded motion, pairing or auxiliary media");
+            }
         }
         let format = match (
             tags.get("File:FileType").and_then(Value::as_str),
@@ -322,6 +327,20 @@ fn tag(grouped: &str) -> &str {
     grouped.rsplit(':').next().unwrap_or(grouped)
 }
 
+fn basic_tag(key: &str) -> bool {
+    matches!(
+        tag(key),
+        "SourceFile"
+            | "Validate"
+            | "Error"
+            | "Warning"
+            | "FileType"
+            | "ImageWidth"
+            | "ImageHeight"
+            | "HandlerType"
+    )
+}
+
 fn check_suffix(file: &mut (impl Read + Seek), suffix: &[u8]) -> Result<(), &'static str> {
     let mut buffer = [0; 12];
     let tail = &mut buffer[..suffix.len()];
@@ -362,6 +381,16 @@ fn check_video_boxes(file: &mut (impl Read + Seek), total: u64) -> Result<(), &'
         match &kind {
             b"moov" if !movie && size > header_size => movie = true,
             b"mdat" if size > header_size => media = true,
+            b"uuid" if size >= header_size + 45 => {
+                let mut header = [0; 45];
+                file.read_exact(&mut header).map_err(|_| invalid)?;
+                if !header.starts_with(b"\xd8\xfe\xc3\xd6\x1b\x0e\x48\x3c\x92\x97\x58\x28\x87\x7e\xc4\x81\0\0\0\0manifest\0")
+                    || &header[41..] != b"jumb"
+                    || !(8..=size - header_size - 37).contains(&u64::from(u32::from_be_bytes(header[37..41].try_into().unwrap())))
+                {
+                    return Err("unrecognized or auxiliary video box");
+                }
+            }
             b"ftyp" | b"wide" | b"free" | b"skip" | b"moof" | b"mfra" | b"styp" | b"sidx"
             | b"prft" => {}
             _ => return Err("unrecognized or auxiliary video box"),
@@ -371,39 +400,45 @@ fn check_video_boxes(file: &mut (impl Read + Seek), total: u64) -> Result<(), &'
     Err("too many video boxes to verify")
 }
 
-fn verified_metadata(tags: &Map<String, Value>, allow_minor_warnings: bool) -> bool {
+enum Diagnostics {
+    Strict,
+    Original,
+    Camera,
+}
+
+fn verified_metadata(tags: &Map<String, Value>, policy: Diagnostics) -> bool {
     let Some(validation) = tags.get("ExifTool:Validate").and_then(Value::as_str) else {
         return false;
     };
-    let mut counts = validation.split_ascii_whitespace();
-    let (Some("0"), Some(warnings), Some(minor), None) =
-        (counts.next(), counts.next(), counts.next(), counts.next())
-    else {
-        return false;
-    };
-    let Ok(warnings) = warnings.parse::<u64>() else {
-        return false;
-    };
-    if minor.parse::<u64>() != Ok(warnings) || (!allow_minor_warnings && warnings > 0) {
-        return false;
-    }
-    tags.iter().all(|(key, value)| match tag(key) {
-        "Error" => false,
-        "Warning" => {
-            warnings > 0
-                && value
-                    .as_str()
-                    .and_then(|warning| warning.strip_prefix("[minor] "))
-                    .is_some_and(|warning| {
-                        warning.starts_with("Odd offset for ")
-                            || warning == "XMP is missing xpacket wrapper"
-                    })
+    let mut warnings = 0;
+    let mut minor = 0;
+    for (key, value) in tags {
+        match tag(key) {
+            "Error" => return false,
+            "Warning" => {
+                let Some(message) = value.as_str() else {
+                    return false;
+                };
+                let ordinary = message.strip_prefix("[minor] ").is_some_and(|text| {
+                    text.starts_with("Odd offset for ") || text == "XMP is missing xpacket wrapper"
+                });
+                if !match policy {
+                    Diagnostics::Strict => false,
+                    Diagnostics::Original => ordinary,
+                    Diagnostics::Camera => ordinary || hdr::camera_warning(message),
+                } {
+                    return false;
+                }
+                warnings += 1;
+                minor += usize::from(message.starts_with("[minor] "));
+            }
+            _ => {}
         }
-        _ => true,
-    })
+    }
+    validation == format!("0 {warnings} {minor}")
 }
 
-fn inspect(dir: &TempDir) -> Result<Map<String, Value>, &'static str> {
+fn inspect(dir: &TempDir, validate: bool) -> Result<Map<String, Value>, &'static str> {
     let mut command = media_command("exiftool", dir);
     command
         .args([
@@ -414,7 +449,7 @@ fn inspect(dir: &TempDir) -> Result<Map<String, Value>, &'static str> {
             "-a",
             "-n",
             "-ee",
-            "-validate",
+            if validate { "-validate" } else { "-struct" },
             "-warning",
             "-error",
             "-filetype",
@@ -431,6 +466,7 @@ fn inspect(dir: &TempDir) -> Result<Map<String, Value>, &'static str> {
             "-embeddedvideo*",
             "-directoryitemsemantic",
             "-containerdirectory",
+            "-XMP-hdrgm:Version",
             "-animationframes",
             "-mpf:all",
             "-trailer",
@@ -456,12 +492,16 @@ fn media_command(program: &str, dir: &TempDir) -> Command {
 }
 
 fn probe(command: &mut Command) -> Option<Vec<u8>> {
+    bounded_output(command, MAX_PROBE_OUTPUT)
+}
+
+fn bounded_output(command: &mut Command, limit: u64) -> Option<Vec<u8>> {
     let mut child = command.spawn().ok()?;
     let stdout = child.stdout.take().expect("media probe stdout is piped");
     let reader = thread::spawn(move || {
         let mut bytes = Vec::new();
         stdout
-            .take(MAX_PROBE_OUTPUT + 1)
+            .take(limit + 1)
             .read_to_end(&mut bytes)
             .map(|_| bytes)
     });
@@ -478,5 +518,5 @@ fn probe(command: &mut Command) -> Option<Vec<u8>> {
         }
     };
     let bytes = reader.join().ok()?.ok()?;
-    (success && bytes.len() as u64 <= MAX_PROBE_OUTPUT).then_some(bytes)
+    (success && bytes.len() as u64 <= limit).then_some(bytes)
 }

@@ -74,11 +74,13 @@ Use the **same journal file** for every apply run on these accounts and albums. 
 
 On Linux, install ExifTool (tested with 13.68) and FFmpeg on the executable path. In addition to the dry-run scopes, each key needs `asset.download`, `asset.edit.get`, `asset.upload`, `asset.view` and `albumAsset.delete`. Never grant `asset.delete`.
 
-`--apply` copies unedited JPEG, PNG, MP4 and MOV files byte-for-byte when they pass media checks. This includes all embedded location tags, even if the sender changed or removed the location in Immich. Minor ExifTool warnings about odd EXIF offsets or a missing XMP packet wrapper do not block these originals. Other diagnostics, embedded pairing indicators and unknown containers still leave the item in Send. HEIC is not supported. For stacks, the job sends only the explicitly selected IDs, including non-primary members.
+`--apply` copies unedited JPEG, PNG, MP4 and MOV files byte-for-byte when they pass media checks. This includes all embedded location tags, even if the sender changed or removed the location in Immich. HEIC is not supported. For stacks, the job sends only the explicitly selected IDs, including non-primary members.
+
+The job accepts odd EXIF offsets and missing XMP packet wrappers. For [Ultra HDR JPEGs](https://developer.android.com/media/platform/hdr-image-format), it also accepts specific camera warnings about tag order, EXIF versions and vendor data if a separate metadata read is clean. The gain map and optional portrait layers (original, depth and confidence) must match the directory and decode. The recipient gets the complete file, including the portrait's underlying image. Videos can contain metadata tracks and a C2PA manifest. The job does not verify C2PA signatures.
 
 The spool uses private directories under `$TMPDIR` (or the system temp directory). Each image file is capped at 64 MiB and each video at 512 MiB. Rendering an edited JPEG uses separate source and output files. Normal exits remove the spool; a hard kill can leave it on disk.
 
-Before removing a Send entry, delivery verifies the copy's owner, checksum and active timeline membership using an exact-ID metadata search and the asset's stack details. A non-primary stack member does not count. New uploads must also have an extracted capture time and match the sender's capture instant and local day.
+Before removing a Send entry, delivery verifies the copy's owner, checksum and active timeline membership using an exact-ID metadata search and the asset's stack details. A non-primary stack member does not count. New uploads must match the sender's capture time and local day. If the sender's timestamp has no fractional seconds, Immich may restore subseconds within that same second when importing an unedited standalone image. The recipient's extracted time and file timestamp must agree.
 
 An exact byte match already on the recipient's timeline counts as delivered. For edited items that means a match for the rendered JPEG, not the sender's original. The job leaves the recipient's edits and date alone.
 
@@ -86,7 +88,7 @@ Before checking for an existing match or uploading, FFmpeg must decode one frame
 
 ### Live Photos
 
-On Immich v4.0.1, the job supports an explicitly selected, unedited JPEG or PNG with an explicit `livePhotoVideoId` pointing to an unedited, unstacked, hidden MP4 or MOV owned by the sender. Both originals must pass the same checksum and media checks as standalone files and decode locally. The job holds embedded pairing identifiers and auxiliary media because [Immich can silently relink assets](https://github.com/immich-app/immich/blob/v4.0.1/server/src/services/metadata.service.ts#L175-L204), hiding an existing video and removing it from its albums. If either component is unavailable or unsafe, the still is not sent by itself.
+On Immich v4.0.1, the job supports an explicitly selected, unedited JPEG or PNG with an explicit `livePhotoVideoId` pointing to an unedited, unstacked, hidden MP4 or MOV owned by the sender. Both originals must pass the same checksum and media checks as standalone files and decode locally. For [Google Motion Photos](https://developer.android.com/media/platform/motion-photo-format) with an Ultra HDR gain map, the embedded MP4, ExifTool's extracted video and the linked hidden clip must match byte-for-byte before either upload. The job holds other embedded motion and pairing identifiers because [Immich can silently relink assets](https://github.com/immich-app/immich/blob/v4.0.1/server/src/services/metadata.service.ts#L175-L204), hiding an existing video and removing it from its albums. If either component is unavailable or unsafe, the still is not sent by itself.
 
 Delivery requires one active recipient timeline still linked to the exact recipient-owned hidden video. The same playback check applies to that video.
 

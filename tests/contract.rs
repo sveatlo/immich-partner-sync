@@ -203,6 +203,46 @@ fn delete_fixture(session: &Api, source: &str, source_checksum: &Value) {
 
 #[test]
 #[ignore = "starts a throwaway Immich v4.0.1 Docker Compose project"]
+fn scheduled_apply_preserves_google_motion_photo_extracted_by_immich() {
+    let stack = Stack::start();
+    let (a, b) = Account::seed(stack.api());
+    let motion = Media::motion();
+    let photo = Media::ultra_hdr(false, Some(&motion.bytes));
+    let still = a.session.upload(&photo, None, None);
+    a.session
+        .wait_for_asset(&still, |dto| dto["livePhotoVideoId"].is_string());
+    let source = a.session.get(&format!("assets/{still}"));
+    let clip = text(&source["livePhotoVideoId"]);
+    a.session
+        .wait_for_asset(clip, |dto| dto["exifInfo"]["dateTimeOriginal"].is_string());
+    let send_a = a.session.album("Send", &[&still]);
+    let send_b = b.session.album("Send", &[]);
+    let config = apply_config(&stack, &a, &b, &send_a, &send_b);
+    let output = scheduled_apply(&config);
+    assert!(album_members(&a.session, &send_a).is_empty(), "{output}");
+    let timeline = b.session.timeline();
+    let [(copy, Some(video))] = &timeline[..] else {
+        panic!("expected one linked Motion Photo: {output}");
+    };
+    assert_ne!(copy, &still);
+    assert_ne!(video, clip);
+    assert_eq!(
+        b.session.bytes(&format!("assets/{copy}/original"), &[]),
+        photo.bytes
+    );
+    assert_eq!(
+        b.session.bytes(&format!("assets/{video}/original"), &[]),
+        motion.bytes
+    );
+    assert_eq!(
+        b.session.get(&format!("assets/{video}"))["visibility"],
+        "hidden"
+    );
+    stack.stop();
+}
+
+#[test]
+#[ignore = "starts a throwaway Immich v4.0.1 Docker Compose project"]
 fn scheduled_apply_delivers_and_recognizes_one_playable_live_photo() {
     let stack = Stack::start();
     let (a, b) = Account::seed(stack.api());

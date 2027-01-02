@@ -108,6 +108,79 @@ impl Media {
         }
     }
 
+    pub fn ultra_hdr(portrait: bool, motion: Option<&[u8]>) -> Self {
+        use image::{RgbImage, codecs::jpeg::JpegEncoder};
+
+        let mut jpeg = Vec::new();
+        JpegEncoder::new(&mut jpeg)
+            .encode_image(&RgbImage::new(64, 48))
+            .unwrap();
+        let mut items = vec![
+            ("Primary", "image/jpeg", 0),
+            ("GainMap", "image/jpeg", jpeg.len()),
+        ];
+        if portrait {
+            for role in ["Original", "Depth", "Confidence"] {
+                items.push((role, "image/jpeg", jpeg.len()));
+            }
+        }
+        let camera = if let Some(video) = motion {
+            items.push(("MotionPhoto", "video/mp4", video.len()));
+            r#"GCamera:MotionPhoto="1" GCamera:MotionPhotoVersion="1""#
+        } else {
+            ""
+        };
+        let entries = items.iter().map(|(role, mime, len)| format!(
+            r#"<rdf:li rdf:parseType="Resource"><Container:Item Item:Semantic="{role}" Item:Mime="{mime}" Item:Length="{len}"/></rdf:li>"#
+        )).collect::<String>();
+        let xmp = format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+<rdf:Description rdf:about="" xmlns:hdrgm="http://ns.adobe.com/hdr-gain-map/1.0/"
+ xmlns:GCamera="http://ns.google.com/photos/1.0/camera/"
+ xmlns:Container="http://ns.google.com/photos/1.0/container/"
+ xmlns:Item="http://ns.google.com/photos/1.0/container/item/"
+ hdrgm:Version="1.0" {camera}>
+<Container:Directory><rdf:Seq>{entries}</rdf:Seq></Container:Directory>
+</rdf:Description></rdf:RDF></x:xmpmeta>"#
+        );
+        let mut bytes = b"\xff\xd8\xff\xeb\x00\x06test\xff\xe1".to_vec();
+        let prefix = b"http://ns.adobe.com/xap/1.0/\0";
+        bytes.extend(
+            u16::try_from(2 + prefix.len() + xmp.len())
+                .unwrap()
+                .to_be_bytes(),
+        );
+        bytes.extend(prefix);
+        bytes.extend(xmp.as_bytes());
+        bytes.extend(b"\xff\xe2\x00\x58MPF\0");
+        let tiff = bytes.len();
+        bytes.extend(b"MM\0\x2a\0\0\0\x08\0\x03");
+        bytes.extend(b"\xb0\0\0\x07\0\0\0\x040100");
+        bytes.extend(b"\xb0\x01\0\x04\0\0\0\x01\0\0\0\x02");
+        bytes.extend(b"\xb0\x02\0\x07\0\0\0\x20\0\0\0\x32\0\0\0\0");
+        let primary = tiff + 82 + jpeg.len() - 2;
+        for (kind, len, offset) in [(0x30000_u32, primary, 0), (0, jpeg.len(), primary - tiff)] {
+            bytes.extend(kind.to_be_bytes());
+            bytes.extend(u32::try_from(len).unwrap().to_be_bytes());
+            bytes.extend(u32::try_from(offset).unwrap().to_be_bytes());
+            bytes.extend([0; 4]);
+        }
+        bytes.extend(&jpeg[2..]);
+        for (_, mime, _) in items.into_iter().skip(1) {
+            bytes.extend(if mime == "image/jpeg" {
+                &jpeg
+            } else {
+                motion.unwrap()
+            });
+        }
+        Self {
+            name: "hdr.jpg",
+            mime: "image/jpeg",
+            bytes,
+        }
+    }
+
     pub fn motion() -> Self {
         let output = ffmpeg()
             .args([

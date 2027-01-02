@@ -48,6 +48,7 @@ struct World {
     pickup_album_reads: usize,
     copies: [Option<&'static str>; 2],
     bad_capture: [bool; 2],
+    recipient_capture: Option<&'static str>,
     duplicate_upload: bool,
     replacement_match: bool,
     first_album: Option<&'static str>,
@@ -139,6 +140,7 @@ impl World {
             pickup_album_reads: 0,
             copies: [None; 2],
             bad_capture: [false; 2],
+            recipient_capture: None,
             duplicate_upload: false,
             replacement_match: false,
             first_album: None,
@@ -297,6 +299,8 @@ impl World {
     fn asset(&self, i: usize, source: bool) -> Value {
         let date = if !source && self.bad_capture[i] {
             "2010-03-04T05:06:07.000Z"
+        } else if !source {
+            self.recipient_capture.unwrap_or(CAPTURE)
         } else {
             CAPTURE
         };
@@ -897,6 +901,123 @@ fn assert_legacy_damaged_jpeg_held(stop: Stop, state: &str) {
     assert_eq!(journal_state(), state);
     assert!(log(&output).contains("pending: FFmpeg"), "{}", log(&output));
     ok(output);
+}
+
+#[test]
+fn camera_original_recovers_subseconds_for_a_whole_second_source() {
+    let mut world = World::new();
+    world.bytes[0] = media::Media::ultra_hdr(false, None).bytes;
+    world.hashes[0] = STANDARD.encode(Sha1::digest(&world.bytes[0]));
+    world.recipient_capture = Some("2024-01-31T23:10:00.827Z");
+    let run = world.run(None);
+    assert_eq!(world.cleanup, [1, 0], "{}", log(&run));
+    ok(run);
+}
+
+#[test]
+fn camera_ultra_hdr_rejects_broken_layers_and_unknown_segments() {
+    for case in ["layer", "segment", "role"] {
+        let mut world = World::new();
+        let mut bytes = media::Media::ultra_hdr(true, None).bytes;
+        match case {
+            "layer" => {
+                let last = bytes.windows(2).rposition(|b| b == [0xff, 0xd8]).unwrap();
+                let end = bytes.len() - 2;
+                bytes[last + 3..end].fill(0);
+            }
+            "segment" => bytes[3] = 0xe9,
+            _ => {
+                let start = bytes.windows(5).position(|b| b == b"Depth").unwrap();
+                bytes[start..start + 5].copy_from_slice(b"Other");
+            }
+        }
+        world.hashes[0] = STANDARD.encode(Sha1::digest(&bytes));
+        world.bytes[0] = bytes;
+        let run = world.run(None);
+        assert_eq!(
+            (world.uploads, world.cleanup),
+            ([0; 2], [0; 2]),
+            "{case}: {}",
+            log(&run)
+        );
+        ok(run);
+    }
+}
+
+#[test]
+fn camera_ultra_hdr_preserves_gain_map_and_portrait_layers() {
+    for portrait in [false, true] {
+        let mut world = World::new();
+        world.bytes[0] = media::Media::ultra_hdr(portrait, None).bytes;
+        world.hashes[0] = STANDARD.encode(Sha1::digest(&world.bytes[0]));
+        let run = world.run(None);
+        assert_eq!(
+            (world.uploads, world.cleanup),
+            ([1, 0], [1, 0]),
+            "{}",
+            log(&run)
+        );
+        ok(run);
+    }
+}
+
+#[test]
+fn camera_motion_requires_matching_hidden_clip_before_either_upload() {
+    for scenario in ["paired", "unlinked", "mismatch", "extra", "truncated"] {
+        let mut world = World::live();
+        let mut motion = world.bytes[1].clone();
+        match scenario {
+            "unlinked" => world.source_linked = false,
+            "mismatch" => motion[30] ^= 1,
+            _ => {}
+        }
+        let mut still = media::Media::ultra_hdr(false, Some(&motion)).bytes;
+        if scenario == "extra" {
+            still.extend(b"unknown");
+        } else if scenario == "truncated" {
+            still.pop();
+        }
+        world.bytes[0] = still;
+        world.hashes[0] = STANDARD.encode(Sha1::digest(&world.bytes[0]));
+        let run = world.run(None);
+        let expected = usize::from(scenario == "paired");
+        assert_eq!(
+            (world.uploads, world.cleanup),
+            ([expected; 2], [expected, 0]),
+            "{scenario}: {}",
+            log(&run)
+        );
+        ok(run);
+    }
+}
+
+#[test]
+fn camera_video_accepts_only_recognized_manifest_boxes() {
+    for valid in [true, false] {
+        let mut world = World::video();
+        let mut payload =
+            b"\xd8\xfe\xc3\xd6\x1b\x0e\x48\x3c\x92\x97\x58\x28\x87\x7e\xc4\x81\0\0\0\0manifest\0"
+                .to_vec();
+        payload.extend([0; 8]);
+        payload.extend(b"\0\0\0\x14jumb\0\0\0\x0ctest1234");
+        if !valid {
+            payload[0] ^= 1;
+        }
+        let video = &mut world.bytes[1];
+        video.extend(u32::try_from(payload.len() + 8).unwrap().to_be_bytes());
+        video.extend(b"uuid");
+        video.extend(payload);
+        world.hashes[1] = STANDARD.encode(Sha1::digest(&*video));
+        let run = world.run(None);
+        let expected = usize::from(valid);
+        assert_eq!(
+            (world.uploads[1], world.cleanup[1]),
+            (expected, expected),
+            "{}",
+            log(&run)
+        );
+        ok(run);
+    }
 }
 
 #[test]
